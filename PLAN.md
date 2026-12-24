@@ -1,6 +1,6 @@
 # gpgkit: GnuPG and OpenPGP card protocols as typed, I/O-free Rust
 
-Status: **scaffolded 2026-12-23 at the owner's request; untiered and unsequenced.** Nothing is built.
+Status: **scaffolded 2026-12-23 at the owner's request; untiered and unsequenced.** Rung 1 is built; no I/O is.
 
 ## The idea
 

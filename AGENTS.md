@@ -24,7 +24,7 @@ Run these from this directory; all four must pass before a change is done.
 ## This project
 
 `PLAN.md` is the design and the ladder, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/sources.md`
-the sources and what was read. Scaffolded 2026-12-23 at the owner's request; no behaviour is built.
+the sources and what was read. Scaffolded 2026-12-23 at the owner's request; rung 1 (typed identifiers) is built, with no I/O.
 
 - Clean room: build from specifications served by `primarysource`. If one is not served, find where the standard is
   defined and add it there as a collection. Do not read implementation source code to fill a gap; downloading source
