@@ -1,4 +1,4 @@
-//! GnuPG and OpenPGP card protocols as typed, I/O-free Rust
+//! `GnuPG` and `OpenPGP` card protocols as typed, I/O-free Rust
 
 /// The name of this crate, as Cargo knows it.
 #[must_use]
