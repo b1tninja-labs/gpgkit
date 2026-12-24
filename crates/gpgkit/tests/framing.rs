@@ -429,6 +429,12 @@ fn debug_output_shows_no_data() {
         format!("{key:?}"),
         format!("{:?}", Response::parse(&answer).unwrap()),
     ];
+    // Exact text, since a leaked length is a number no list of banned words would catch.
+    assert_eq!(
+        shown[0],
+        "Command { instruction: Verify, p1: 00, p2: 83, .. }"
+    );
+    assert_eq!(shown[3], "Response { status: Success, .. }");
     for text in shown {
         for leak in ["238", "0xEE", "0xee", "EE,", "data", "len"] {
             assert!(!text.contains(leak), "{leak} in {text}");
