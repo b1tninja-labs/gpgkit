@@ -23,4 +23,4 @@ Status:
 |---|---|---|
 | G1 | Scope: only the card protocol, or also the `gpg-agent` protocol and OpenPGP packets in Rust (`pgpenv` reads packets in Python) | card protocol only |
 | G2 | Path dependency on `cardkit` for the APDU layer | no dependency |
-| G3 | A GitHub repository, and its visibility. The owner asked for the push on 2026-12-23; created private | private: `b1tninja-labs/gpgkit` |
+| G3 | A GitHub repository, and its visibility. The owner asked for the push on 2026-12-23, then for it to be public | public: `b1tninja-labs/gpgkit` |
