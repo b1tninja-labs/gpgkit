@@ -1,12 +1,13 @@
 # gpgkit roadmap: the obligation matrix and the open decisions
 
 Written 2026-12-23. Rows are `Status | Obligation | Anchor | Test`, the grammar `projecthub sync` reads for Rust
-projects. Rung 1 is built, rung 0 awaits review; no command is framed and there is no I/O.
+projects. Rung 1 is built, rung 0 awaits review, rung 2 is built in part; there is no I/O.
 
 Status:
 
 - `[ok]` the named test exists and passed on the date given.
-- `[open]` not built; the test cell names the stub, or says `none` for a row whose work is not code.
+- `[open]` not built, or built with gaps; the test cell names the stub or the partial test and the gaps, or says
+  `none` for a row whose work is not code.
 
 ## Obligations
 
@@ -14,7 +15,7 @@ Status:
 |---|---|---|---|
 | [open] | Source import: the OpenPGP card specification is served by `primarysource` or pinned locally, and the choice is recorded (rung 0) | `docs/sources.md`; served as `gnupg:openpgp-card`, version 3.4.1 | none: review |
 | [ok] | Constants: application identifier, instructions, data object tags and status words, typed and checked against the specification (rung 1); Yubico's attestation values are left to `ybkit` | card specification §4.2.1, §4.4.1, §4.4.2, §7.1, §7.2, §7.9 | `crates/gpgkit/tests/identifiers.rs`, 2026-12-23 |
-| [open] | Command and answer framing for selection, data objects and the key operations, with the commands that consume a retry or destroy a key marked (rung 2); includes class and parameter bytes, which data objects each command reaches, and the key import tags | card specification §7, §4.4; partly read | none: not started |
+| [open] | Command and answer framing for selection, data objects and the key operations, with the commands that consume a retry or destroy a key marked (rung 2); includes class and parameter bytes, which data objects each command reaches, and the key import tags | card specification §4.4, §7 | `crates/gpgkit/tests/framing.rs`, 2026-12-23, covers part. Gaps: class byte `00` only (no secure messaging, no command chaining); no GET DATA with the odd instruction byte; answers are split into data and status only (no public key or other data object is parsed); the lengths of PUT DATA values and of key parts are not checked; passwords and keys held in a command are not wiped from memory; the length fields follow the examples of the specification, `ISO 7816-4` not read |
 | [open] | An in-memory emulated card that reports itself as emulated (rung 3) | `PLAN.md`, "What it must not do" | none: not started |
 
 ## Open decisions (owner)

@@ -3,7 +3,9 @@
 GnuPG and OpenPGP card protocols as typed, I/O-free Rust
 
 Status: early. The identifiers of the OpenPGP card application (application identifier, instruction bytes, data
-object tags, status words) are typed. No command is framed and nothing talks to a card.
+object tags, status words) are typed, and its commands and answers are framed: `Command` builds the bytes and says
+whether sending them can use up a password try or destroy a key; `Response` splits an answer. Secure messaging and
+command chaining are not built, and nothing talks to a card.
 
 ## Use
 
