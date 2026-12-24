@@ -1,0 +1,12 @@
+[package]
+name = "gpgkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GnuPG and OpenPGP card protocols as typed, I/O-free Rust"
+readme = "../../README.md"
+publish = false # remove once the name is confirmed free: python names.py --crates gpgkit
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+# gpgkit roadmap: the obligation matrix and the open decisions
+
+Written 2026-12-23. Rows are `Status | Obligation | Anchor | Test`, the grammar `projecthub sync` reads for Rust
+projects. Nothing is built.
+
+Status:
+
+- `[ok]` the named test exists and passed on the date given.
+- `[open]` not built; the test cell names the stub, or says `none` for a row whose work is not code.
+
+## Obligations
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | Source import: the OpenPGP card specification is served by `primarysource` or pinned locally, and the choice is recorded (rung 0) | `docs/sources.md`; located, unread | none: review |
+| [open] | Constants: application identifier, instructions, data object tags and status words, typed and checked against the specification (rung 1) | unread | none: not started |
+| [open] | Command and answer framing for selection, data objects and the key operations, with the commands that consume a retry or destroy a key marked (rung 2) | unread | none: not started |
+| [open] | An in-memory emulated card that reports itself as emulated (rung 3) | `PLAN.md`, "What it must not do" | none: not started |
+
+## Open decisions (owner)
+
+| # | Decision | Default until answered |
+|---|---|---|
+| G1 | Scope: only the card protocol, or also the `gpg-agent` protocol and OpenPGP packets in Rust (`pgpenv` reads packets in Python) | card protocol only |
+| G2 | Path dependency on `cardkit` for the APDU layer | no dependency |
+| G3 | A GitHub repository, and its visibility | local only |
