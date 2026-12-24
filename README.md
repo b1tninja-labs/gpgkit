@@ -2,7 +2,8 @@
 
 GnuPG and OpenPGP card protocols as typed, I/O-free Rust
 
-Status: scaffold. Nothing here is implemented beyond `name()`.
+Status: early. The identifiers of the OpenPGP card application (application identifier, instruction bytes, data
+object tags, status words) are typed. No command is framed and nothing talks to a card.
 
 ## Use
 

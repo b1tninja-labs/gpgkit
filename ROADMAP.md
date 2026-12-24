@@ -1,20 +1,20 @@
 # gpgkit roadmap: the obligation matrix and the open decisions
 
 Written 2026-12-23. Rows are `Status | Obligation | Anchor | Test`, the grammar `projecthub sync` reads for Rust
-projects. Nothing is built.
+projects. Rungs 0 and 1 are done; no command is framed and there is no I/O.
 
 Status:
 
-- `[ok]` the named test exists and passed on the date given.
+- `[ok]` the named test exists and passed on the date given; for a row whose work is not code, the review was done.
 - `[open]` not built; the test cell names the stub, or says `none` for a row whose work is not code.
 
 ## Obligations
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
-| [open] | Source import: the OpenPGP card specification is served by `primarysource` or pinned locally, and the choice is recorded (rung 0) | `docs/sources.md`; located, unread | none: review |
-| [open] | Constants: application identifier, instructions, data object tags and status words, typed and checked against the specification (rung 1) | unread | none: not started |
-| [open] | Command and answer framing for selection, data objects and the key operations, with the commands that consume a retry or destroy a key marked (rung 2) | unread | none: not started |
+| [ok] | Source import: the OpenPGP card specification is served by `primarysource` or pinned locally, and the choice is recorded (rung 0) | `docs/sources.md`; served as `gnupg:openpgp-card`, version 3.4.1 | none: review, 2026-12-23 |
+| [ok] | Constants: application identifier, instructions, data object tags and status words, typed and checked against the specification (rung 1); Yubico's attestation values are left to `ybkit` | card specification §4.2.1, §4.4.1, §4.4.2, §7.1, §7.2, §7.9 | `crates/gpgkit/tests/identifiers.rs`, 2026-12-23 |
+| [open] | Command and answer framing for selection, data objects and the key operations, with the commands that consume a retry or destroy a key marked (rung 2); includes class and parameter bytes, which data objects each command reaches, and the key import tags | card specification §7, §4.4; partly read | none: not started |
 | [open] | An in-memory emulated card that reports itself as emulated (rung 3) | `PLAN.md`, "What it must not do" | none: not started |
 
 ## Open decisions (owner)
