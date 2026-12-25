@@ -380,7 +380,8 @@ impl UserInteraction {
 /// The application related data (data object `6E`).
 ///
 /// Every field is optional here: which objects a card must send depends on what it supports. An object that is there
-/// and wrong fails the whole answer, except the historical bytes, which are read when asked for.
+/// and wrong fails the whole answer. Only what is inside the historical bytes waits until it is asked for; their
+/// limit of 15 bytes is checked with the rest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationRelatedData<'a> {
     /// The full application identifier.

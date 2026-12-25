@@ -533,3 +533,82 @@ fn hostile_bytes_do_not_panic() {
         read_all(&bytes);
     }
 }
+
+/// The fixtures above leave these bits clear or never use these values, so a wrong one would not show.
+#[test]
+fn each_remaining_bit_and_value_has_its_own_meaning() {
+    for (byte, extended, in_atr) in [(0x40, true, false), (0x20, false, true)] {
+        let bytes = [0x00, 0x73, 0x00, 0x00, byte, 0x03, 0x90, 0x00];
+        let historical = HistoricalBytes::parse(&bytes).unwrap();
+        let tables = historical.capabilities.unwrap();
+        assert_eq!(
+            (
+                tables.extended_length(),
+                tables.extended_length_in_atr_info()
+            ),
+            (extended, in_atr)
+        );
+        assert!(!tables.command_chaining());
+        assert_eq!(historical.life_cycle, LifeCycle::Initialisation);
+    }
+
+    for (flags, secure_messaging, aes) in [(0x80, true, false), (0x02, false, true)] {
+        for (number, algorithm) in [
+            (1, SecureMessagingAlgorithm::Aes128),
+            (2, SecureMessagingAlgorithm::Aes256),
+            (3, SecureMessagingAlgorithm::Scp11b),
+        ] {
+            let mut value = CAPABILITIES;
+            value[..2].copy_from_slice(&[flags, number]);
+            let answer = object(0xC0, &value);
+            let data = ApplicationRelatedData::parse(&answer).unwrap();
+            let capabilities = data.capabilities.unwrap();
+            assert_eq!(
+                (capabilities.secure_messaging(), capabilities.aes()),
+                (secure_messaging, aes)
+            );
+            assert_eq!(capabilities.secure_messaging_algorithm, algorithm);
+        }
+    }
+
+    let passwords = PasswordStatus::parse(&[0x00, 0x88, 0x08, 0x20, 3, 3, 3]).unwrap();
+    assert!(!passwords.signing_password_stays_verified);
+    assert_eq!(
+        (passwords.user_format, passwords.user_max_length),
+        (PasswordFormat::PinBlock2, 8)
+    );
+    assert_eq!(
+        (passwords.admin_format, passwords.admin_max_length),
+        (PasswordFormat::Utf8OrDerived, 32)
+    );
+
+    for (byte, sex) in [(b"1", Sex::Male), (b"2", Sex::Female)] {
+        let answer = object(0x5F35, byte);
+        assert_eq!(CardholderData::parse(&answer).unwrap().sex, Some(sex));
+    }
+
+    let fields = [
+        object(0x81, &[0x03]),
+        object(0x82, &[0x08]),
+        object(0x85, b"codesalt"),
+        object(0x88, &[0x5B; 32]),
+    ]
+    .concat();
+    let kdf = Kdf::parse(&fields).unwrap();
+    assert_eq!(kdf.hash, Some(KdfHash::Sha256));
+    assert_eq!(kdf.resetting_code_salt, Some(&b"codesalt"[..]));
+    assert_eq!(kdf.initial_admin_hash, Some(&[0x5B; 32][..]));
+
+    for (number, format) in [
+        (1, RsaImportFormat::StandardWithModulus),
+        (2, RsaImportFormat::Crt),
+        (3, RsaImportFormat::CrtWithModulus),
+    ] {
+        let mut value = RSA_2048;
+        value[5] = number;
+        assert!(matches!(
+            AlgorithmAttributes::parse(KeyRef::Signature, &value),
+            Ok(AlgorithmAttributes::Rsa { import, .. }) if import == format
+        ));
+    }
+}
