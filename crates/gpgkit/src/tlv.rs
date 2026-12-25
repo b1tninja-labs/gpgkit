@@ -28,10 +28,20 @@ pub(crate) fn encode(tag: u16, value: &[u8]) -> Result<Vec<u8>, FrameError> {
 }
 
 /// Takes one data object off the front: its tag, its value and what follows.
+pub(crate) fn split(bytes: &[u8]) -> Result<(u16, &[u8], &[u8]), ParseError> {
+    let (tag, length, rest) = split_header(bytes)?;
+    if length > rest.len() {
+        return Err(ParseError::Truncated);
+    }
+    let (value, rest) = rest.split_at(length);
+    Ok((tag, value, rest))
+}
+
+/// Takes a tag and a length field off the front, as the private key template lists them without values.
 ///
 /// A tag whose first byte has its five low bits set has a second byte (`Rec. ITU-T X.690` section 8.1.2.4); longer tags
 /// are refused. The length field is one of the three forms of section 4.4.4.
-pub(crate) fn split(bytes: &[u8]) -> Result<(u16, &[u8], &[u8]), ParseError> {
+pub(crate) fn split_header(bytes: &[u8]) -> Result<(u16, usize, &[u8]), ParseError> {
     let (&first, mut rest) = bytes.split_first().ok_or(ParseError::Truncated)?;
     let mut tag = u16::from(first);
     if first & 0x1F == 0x1F {
@@ -49,11 +59,7 @@ pub(crate) fn split(bytes: &[u8]) -> Result<(u16, &[u8], &[u8]), ParseError> {
         [] | [0x81 | 0x82, ..] => return Err(ParseError::Truncated),
         _ => return Err(ParseError::LengthField),
     };
-    if length > rest.len() {
-        return Err(ParseError::Truncated);
-    }
-    let (value, rest) = rest.split_at(length);
-    Ok((tag, value, rest))
+    Ok((tag, length, rest))
 }
 
 /// The content of an answer that may or may not be wrapped in its constructed object's tag and length.

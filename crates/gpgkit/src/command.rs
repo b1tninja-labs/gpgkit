@@ -572,7 +572,7 @@ impl Command {
 }
 
 /// The objects section 4.4.1 lets GET DATA read on their own.
-const fn readable(object: DataObject) -> bool {
+pub(crate) const fn readable(object: DataObject) -> bool {
     use DataObject as D;
     matches!(
         object,
@@ -602,7 +602,7 @@ const fn readable(object: DataObject) -> bool {
 }
 
 /// The objects section 4.4.2 lists for PUT DATA, without the extended header list.
-const fn writable(object: DataObject) -> bool {
+pub(crate) const fn writable(object: DataObject) -> bool {
     use DataObject as D;
     matches!(
         object,

@@ -1,6 +1,6 @@
 # gpgkit: GnuPG and OpenPGP card protocols as typed, I/O-free Rust
 
-Status: **scaffolded 2026-12-23 at the owner's request; untiered and unsequenced.** Rungs 1 and 2 are built, rung 2 with the gaps in `ROADMAP.md`; no I/O is.
+Status: **scaffolded 2026-12-23 at the owner's request; untiered and unsequenced.** Rungs 1 to 3 are built, rungs 2 and 3 with the gaps in `ROADMAP.md`; no I/O is.
 
 ## The idea
 

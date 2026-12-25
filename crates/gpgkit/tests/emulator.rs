@@ -1,0 +1,738 @@
+//! The emulated card, driven by the commands of this crate and read with its parsers.
+//!
+//! The passwords are the published defaults of the specification and made-up ones; the keys are filler bytes.
+
+use std::num::NonZeroU16;
+
+use gpgkit::{
+    AlgorithmAttributes, AlgorithmInformation, ApplicationId, ApplicationRelatedData,
+    AssignableOperation, CardholderData, ChangeablePassword, Command, Crt, DataObject, EcUse,
+    EmulatedCard, Encoding, ExtendedLength, GeneralFeatures, HistoricalBytes, Kdf, KdfAlgorithm,
+    KeyInformation, KeyRef, KeyStatus, LifeCycle, NeedsCryptography, Occurrence, Password,
+    PasswordStatus, PrivateKey, PublicKey, Response, RsaImportFormat, SecuritySupport, Status,
+    TouchPolicy, UserInteraction,
+};
+
+const OK: Status = Status::Success;
+const DENIED: Status = Status::SecurityStatusNotSatisfied;
+const BLOCKED: Status = Status::AuthenticationBlocked;
+const BAD_DATA: Status = Status::IncorrectData;
+const NOT_FOUND: Status = Status::ReferencedDataNotFound;
+
+/// The first prime, second prime and modulus of a made-up key of 2048 bits.
+const P: [u8; 128] = [0xA1; 128];
+const Q: [u8; 128] = [0xB2; 128];
+const N: [u8; 256] = [0xC3; 256];
+const E: [u8; 3] = [0x01, 0x00, 0x01];
+const P256: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+
+/// Sends raw bytes and gives the data and the status of the one answer.
+fn raw(card: &mut EmulatedCard, bytes: &[u8]) -> (Vec<u8>, Status) {
+    let answer = card.transmit(bytes).expect("no cryptography needed");
+    let response = Response::parse(&answer).unwrap();
+    (response.data.to_vec(), response.status)
+}
+
+/// Sends a command and collects its whole answer.
+fn exchange(card: &mut EmulatedCard, command: &Command) -> (Vec<u8>, Status) {
+    let mut data = Vec::new();
+    let mut bytes = command
+        .encode(Encoding::Short)
+        .unwrap_or_else(|_| command.encode(Encoding::Extended).unwrap());
+    loop {
+        let answer = card.transmit(&bytes).expect("no cryptography needed");
+        let response = Response::parse(&answer).unwrap();
+        data.extend_from_slice(response.data);
+        match response.follow_up() {
+            Some(next) => bytes = next.encode(Encoding::Short).unwrap(),
+            None => return (data, response.status),
+        }
+    }
+}
+
+fn status(card: &mut EmulatedCard, command: &Command) -> Status {
+    exchange(card, command).1
+}
+
+fn refusal(card: &mut EmulatedCard, command: &Command) -> NeedsCryptography {
+    card.transmit(&command.encode(Encoding::Extended).unwrap())
+        .expect_err("needs cryptography")
+}
+
+fn get(card: &mut EmulatedCard, object: DataObject) -> Vec<u8> {
+    let (data, status) = exchange(card, &Command::get_data(object).unwrap());
+    assert_eq!(status, OK, "{object:?}");
+    data
+}
+
+fn put(card: &mut EmulatedCard, object: DataObject, value: &[u8]) -> Status {
+    status(card, &Command::put_data(object, value).unwrap())
+}
+
+fn verify(card: &mut EmulatedCard, password: Password, value: &[u8]) -> Status {
+    status(card, &Command::verify(password, value).unwrap())
+}
+
+fn selected() -> EmulatedCard {
+    let mut card = EmulatedCard::new();
+    assert_eq!(status(&mut card, &Command::select()), OK);
+    card
+}
+
+fn admin() -> EmulatedCard {
+    let mut card = selected();
+    assert_eq!(verify(&mut card, Password::Admin, b"12345678"), OK);
+    card
+}
+
+fn password_status(card: &mut EmulatedCard) -> PasswordStatus {
+    PasswordStatus::parse(&get(card, DataObject::PasswordStatus)).unwrap()
+}
+
+fn key_status(card: &mut EmulatedCard, key: KeyRef) -> KeyStatus {
+    let data = get(card, DataObject::KeyInformation);
+    KeyInformation::parse(&data).unwrap().status(key).unwrap()
+}
+
+fn rsa_key(modulus: Option<&[u8]>) -> PrivateKey<'_> {
+    PrivateKey::Rsa {
+        e: &E,
+        p: &P,
+        q: &Q,
+        crt: None,
+        modulus,
+    }
+}
+
+fn import(card: &mut EmulatedCard, key: KeyRef, private: &PrivateKey<'_>) -> Status {
+    status(card, &Command::import_key(key, private).unwrap())
+}
+
+#[test]
+fn the_card_says_it_is_emulated() {
+    let mut card = selected();
+    let aid = get(&mut card, DataObject::ApplicationIdentifier);
+    let aid = ApplicationId::parse(&aid).unwrap();
+    assert_eq!(aid.version, [0x03, 0x04]);
+    assert_eq!(aid.manufacturer, 0xFFFF);
+    assert_eq!(aid.serial.to_be_bytes(), *b"EMUL");
+    // Nothing the card holds is shown.
+    assert_eq!(
+        format!("{card:?}"),
+        "EmulatedCard { selected: true, terminated: false, .. }"
+    );
+}
+
+#[test]
+fn nothing_answers_before_selection() {
+    let mut card = EmulatedCard::new();
+    let read = Command::get_data(DataObject::ApplicationIdentifier).unwrap();
+    assert_eq!(status(&mut card, &read), Status::ConditionsNotSatisfied);
+    assert_eq!(
+        raw(&mut card, &[0x00, 0xA4, 0x04, 0x00, 0x06, 1, 2, 3, 4, 5, 6]).1,
+        Status::FileNotFound
+    );
+    assert_eq!(status(&mut card, &Command::select()), OK);
+    assert_eq!(status(&mut card, &read), OK);
+    card.reset();
+    assert_eq!(status(&mut card, &read), Status::ConditionsNotSatisfied);
+}
+
+#[test]
+fn commands_it_cannot_take_apart_are_refused() {
+    let mut card = selected();
+    for (bytes, expected) in [
+        (&[0x00, 0xCA][..], Status::WrongLength),
+        (&[0x00, 0xDA, 0x00, 0x5B, 0x05, 0x41], Status::WrongLength),
+        (
+            &[0x0C, 0xCA, 0x00, 0x4F, 0x00],
+            Status::SecureMessagingNotSupported,
+        ),
+        (
+            &[0x10, 0xCA, 0x00, 0x4F, 0x00],
+            Status::ChainingNotSupported,
+        ),
+        (&[0x80, 0xCA, 0x00, 0x4F, 0x00], Status::ClassNotSupported),
+        (&[0x00, 0xFF, 0x00, 0x00], Status::InstructionNotSupported),
+        (
+            &[0x00, 0xCB, 0x2F, 0x01, 0x00],
+            Status::InstructionNotSupported,
+        ),
+        (&[0x00; 2049], Status::WrongLength),
+    ] {
+        assert_eq!(raw(&mut card, bytes).1, expected, "{:02X?}", &bytes[..2]);
+    }
+}
+
+#[test]
+fn application_related_data_round_trips() {
+    let mut card = selected();
+    let data = get(&mut card, DataObject::ApplicationRelatedData);
+    let related = ApplicationRelatedData::parse(&data).unwrap();
+    assert_eq!(related.application_id.unwrap().manufacturer, 0xFFFF);
+    assert_eq!(
+        related.extended_length,
+        Some(ExtendedLength {
+            max_command: 2048,
+            max_response: 2048
+        })
+    );
+    assert!(related.general_features.unwrap().button());
+    let capabilities = related.capabilities.unwrap();
+    assert!(capabilities.key_import() && capabilities.aes() && capabilities.kdf());
+    assert!(capabilities.algorithm_attributes_changeable());
+    assert!(!capabilities.secure_messaging() && !capabilities.get_challenge());
+    assert!(capabilities.manage_security_environment && !capabilities.pin_block_2);
+    for key in [
+        KeyRef::Signature,
+        KeyRef::Decryption,
+        KeyRef::Authentication,
+    ] {
+        assert_eq!(
+            *related.algorithms.get(key),
+            Some(AlgorithmAttributes::Rsa {
+                modulus_bits: 2048,
+                exponent_bits: 32,
+                import: RsaImportFormat::StandardWithModulus,
+            })
+        );
+        assert_eq!(
+            related.user_interaction.get(key).unwrap().policy,
+            TouchPolicy::Disabled
+        );
+    }
+    let passwords = related.password_status.unwrap();
+    assert_eq!(passwords.user_tries, 3);
+    assert_eq!(passwords.resetting_code_tries, 0);
+    assert_eq!(passwords.admin_tries, 3);
+    assert_eq!(related.fingerprints.unwrap().signature, None);
+    assert_eq!(related.ca_fingerprints, Some([None; 3]));
+    assert_eq!(related.generation_times.unwrap().decryption, None);
+    let keys = related.key_information.unwrap();
+    assert_eq!(keys.status(KeyRef::Signature), Some(KeyStatus::NotPresent));
+    let historical = HistoricalBytes::parse(related.historical_bytes.unwrap()).unwrap();
+    assert_eq!(historical.life_cycle, LifeCycle::Operational);
+    assert!(historical.capabilities.unwrap().extended_length());
+    assert!(!historical.capabilities.unwrap().command_chaining());
+}
+
+#[test]
+fn single_objects_round_trip() {
+    let mut card = selected();
+    let data = get(&mut card, DataObject::ExtendedLengthInformation);
+    assert_eq!(ExtendedLength::parse(&data).unwrap().max_command, 2048);
+    let data = get(&mut card, DataObject::GeneralFeatureManagement);
+    assert!(GeneralFeatures::parse(&data).unwrap().button());
+    let data = get(&mut card, DataObject::SecuritySupportTemplate);
+    assert_eq!(SecuritySupport::parse(&data).unwrap().signature_count, 0);
+    let data = get(&mut card, DataObject::UserInteractionDecryption);
+    let flag = UserInteraction::parse(KeyRef::Decryption, &data).unwrap();
+    assert_eq!(flag.policy, TouchPolicy::Disabled);
+    let data = get(&mut card, DataObject::Kdf);
+    assert_eq!(Kdf::parse(&data).unwrap().algorithm, KdfAlgorithm::None);
+    for object in [
+        DataObject::SecureMessagingCertificate,
+        DataObject::Fingerprints,
+    ] {
+        // The second is only ever part of another object.
+        let [p1, p2] = object.tag().to_be_bytes();
+        assert_eq!(raw(&mut card, &[0, 0xCA, p1, p2, 0]).1, NOT_FOUND);
+    }
+}
+
+#[test]
+fn a_long_answer_comes_in_parts() {
+    let mut card = selected();
+    let read = Command::get_data(DataObject::AlgorithmInformation).unwrap();
+    let short = read.encode(Encoding::Short).unwrap();
+    let (first, more) = raw(&mut card, &short);
+    assert_eq!(first.len(), 256);
+    assert!(matches!(more, Status::MoreData(_)), "{more:?}");
+    let (whole, done) = exchange(&mut card, &read);
+    assert_eq!(done, OK);
+    assert_eq!(whole[..256], first[..]);
+    let (extended, done) = raw(&mut card, &read.encode(Encoding::Extended).unwrap());
+    assert_eq!((extended.as_slice(), done), (whole.as_slice(), OK));
+    let information = AlgorithmInformation::parse(&whole).unwrap();
+    assert!(information.entries.contains(&(
+        KeyRef::Decryption,
+        AlgorithmAttributes::Ec {
+            usage: EcUse::Ecdh,
+            oid: &P256,
+            import_with_public_key: true,
+        }
+    )));
+    // Another command drops what was left.
+    raw(&mut card, &short);
+    get(&mut card, DataObject::PasswordStatus);
+    let next = Command::get_response(0).encode(Encoding::Short).unwrap();
+    assert_eq!(raw(&mut card, &next).1, Status::ConditionsNotSatisfied);
+}
+
+#[test]
+fn wrong_passwords_count_down_and_block() {
+    let mut card = selected();
+    let ask = Command::password_status(Password::User);
+    assert_eq!(status(&mut card, &ask), Status::NotVerified { retries: 3 });
+    assert_eq!(verify(&mut card, Password::User, b"000000"), DENIED);
+    assert_eq!(status(&mut card, &ask), Status::NotVerified { retries: 2 });
+    assert_eq!(verify(&mut card, Password::User, b"123456"), OK);
+    assert_eq!(status(&mut card, &ask), OK);
+    assert_eq!(password_status(&mut card).user_tries, 3);
+    // The other use of the same password is not verified by it.
+    let signing = Command::password_status(Password::UserSigning);
+    assert_eq!(
+        status(&mut card, &signing),
+        Status::NotVerified { retries: 3 }
+    );
+    for left in [2, 1, 0] {
+        assert_eq!(verify(&mut card, Password::UserSigning, b"000000"), DENIED);
+        assert_eq!(password_status(&mut card).user_tries, left);
+    }
+    // Blocked: the verified state is gone and the right password is refused.
+    assert_eq!(status(&mut card, &ask), Status::NotVerified { retries: 0 });
+    assert_eq!(verify(&mut card, Password::User, b"123456"), BLOCKED);
+    assert_eq!(password_status(&mut card).admin_tries, 3);
+}
+
+#[test]
+fn verification_ends_on_request_selection_and_reset() {
+    let mut card = admin();
+    let ask = Command::password_status(Password::Admin);
+    let unverified = Status::NotVerified { retries: 3 };
+    assert_eq!(status(&mut card, &ask), OK);
+    let forget = Command::reset_verification(Password::Admin);
+    assert_eq!(status(&mut card, &forget), OK);
+    assert_eq!(status(&mut card, &ask), unverified);
+    verify(&mut card, Password::Admin, b"12345678");
+    status(&mut card, &Command::select());
+    assert_eq!(status(&mut card, &ask), unverified);
+    verify(&mut card, Password::Admin, b"12345678");
+    card.reset();
+    status(&mut card, &Command::select());
+    assert_eq!(status(&mut card, &ask), unverified);
+}
+
+#[test]
+fn passwords_are_changed_and_unblocked() {
+    let mut card = selected();
+    let change = |old: &[u8], new: &[u8]| {
+        Command::change_password(ChangeablePassword::User, old, new).unwrap()
+    };
+    assert_eq!(status(&mut card, &change(b"999999", b"fake-pw-1")), DENIED);
+    assert_eq!(password_status(&mut card).user_tries, 2);
+    assert_eq!(status(&mut card, &change(b"123456", b"short")), BAD_DATA);
+    assert_eq!(status(&mut card, &change(b"123456", b"fake-pw-1")), OK);
+    assert_eq!(verify(&mut card, Password::User, b"123456"), DENIED);
+    assert_eq!(verify(&mut card, Password::User, b"fake-pw-1"), OK);
+
+    // Without a resetting code there is nothing to present.
+    let reset =
+        |code: &[u8], new: &[u8]| Command::reset_retry_counter_with_code(code, new).unwrap();
+    assert_eq!(
+        status(&mut card, &reset(b"fake-code", b"fake-pw-2")),
+        BLOCKED
+    );
+    let by_admin = Command::reset_retry_counter_as_admin(b"fake-pw-2").unwrap();
+    assert_eq!(status(&mut card, &by_admin), DENIED);
+    assert_eq!(
+        put(&mut card, DataObject::ResettingCode, b"fake-code"),
+        DENIED
+    );
+    verify(&mut card, Password::Admin, b"12345678");
+    assert_eq!(
+        put(&mut card, DataObject::ResettingCode, b"short"),
+        BAD_DATA
+    );
+    assert_eq!(put(&mut card, DataObject::ResettingCode, b"fake-code"), OK);
+    assert_eq!(password_status(&mut card).resetting_code_tries, 3);
+
+    for _ in 0..3 {
+        verify(&mut card, Password::User, b"000000");
+    }
+    assert_eq!(
+        status(&mut card, &reset(b"wrongcode", b"fake-pw-2")),
+        DENIED
+    );
+    assert_eq!(password_status(&mut card).resetting_code_tries, 2);
+    assert_eq!(status(&mut card, &reset(b"fake-code", b"fake-pw-2")), OK);
+    assert_eq!(password_status(&mut card).user_tries, 3);
+    assert_eq!(password_status(&mut card).resetting_code_tries, 3);
+    assert_eq!(verify(&mut card, Password::User, b"fake-pw-2"), OK);
+    assert_eq!(status(&mut card, &by_admin), OK);
+}
+
+#[test]
+fn writing_needs_the_password_of_the_object() {
+    let mut card = selected();
+    assert_eq!(put(&mut card, DataObject::Name, b"Doe<<Jane"), DENIED);
+    assert_eq!(put(&mut card, DataObject::PrivateUse1, b"one"), DENIED);
+    verify(&mut card, Password::User, b"123456");
+    assert_eq!(put(&mut card, DataObject::PrivateUse1, b"one"), OK);
+    assert_eq!(put(&mut card, DataObject::PrivateUse3, b"three"), OK);
+    assert_eq!(put(&mut card, DataObject::PrivateUse2, b"two"), DENIED);
+    assert_eq!(put(&mut card, DataObject::PrivateUse4, b"four"), DENIED);
+    let fourth = Command::get_data(DataObject::PrivateUse4).unwrap();
+    assert_eq!(status(&mut card, &fourth), DENIED);
+    assert_eq!(get(&mut card, DataObject::PrivateUse1), b"one");
+    assert_eq!(get(&mut card, DataObject::PrivateUse3), b"three");
+    card.reset();
+    status(&mut card, &Command::select());
+    let third = Command::get_data(DataObject::PrivateUse3).unwrap();
+    assert_eq!(status(&mut card, &third), DENIED);
+}
+
+#[test]
+fn cardholder_data_round_trips() {
+    let mut card = admin();
+    assert_eq!(put(&mut card, DataObject::Name, b"Doe<<Jane"), OK);
+    assert_eq!(put(&mut card, DataObject::LanguagePreferences, b"ende"), OK);
+    assert_eq!(put(&mut card, DataObject::Sex, &[0x32]), OK);
+    assert_eq!(put(&mut card, DataObject::Sex, &[0x33]), BAD_DATA);
+    assert_eq!(put(&mut card, DataObject::Name, &[b'a'; 40]), BAD_DATA);
+    assert_eq!(
+        put(&mut card, DataObject::LanguagePreferences, b"end"),
+        BAD_DATA
+    );
+    let data = get(&mut card, DataObject::CardholderRelatedData);
+    let holder = CardholderData::parse(&data).unwrap();
+    assert_eq!(holder.name, Some(&b"Doe<<Jane"[..]));
+    assert_eq!(holder.languages, Some(&b"ende"[..]));
+    assert_eq!(holder.sex, Some(gpgkit::Sex::Female));
+    assert_eq!(
+        put(&mut card, DataObject::Url, b"https://example.invalid/key"),
+        OK
+    );
+    assert_eq!(
+        get(&mut card, DataObject::Url),
+        b"https://example.invalid/key"
+    );
+    assert_eq!(put(&mut card, DataObject::Url, b""), OK);
+    assert_eq!(get(&mut card, DataObject::Url), b"");
+}
+
+#[test]
+fn fingerprints_times_and_status_bytes_are_kept() {
+    let mut card = admin();
+    assert_eq!(
+        put(&mut card, DataObject::FingerprintDecryption, &[7; 20]),
+        OK
+    );
+    assert_eq!(put(&mut card, DataObject::CaFingerprint3, &[9; 20]), OK);
+    assert_eq!(
+        put(
+            &mut card,
+            DataObject::GenerationTimeDecryption,
+            &[0, 0, 1, 0]
+        ),
+        OK
+    );
+    assert_eq!(
+        put(&mut card, DataObject::FingerprintSignature, &[1; 19]),
+        BAD_DATA
+    );
+    assert_eq!(put(&mut card, DataObject::PasswordStatus, &[0x01]), OK);
+    assert_eq!(
+        put(&mut card, DataObject::PasswordStatus, &[0x00, 8, 127, 127]),
+        BAD_DATA
+    );
+    let data = get(&mut card, DataObject::ApplicationRelatedData);
+    let related = ApplicationRelatedData::parse(&data).unwrap();
+    let fingerprints = related.fingerprints.unwrap();
+    assert_eq!(fingerprints.decryption, Some([7; 20]));
+    assert_eq!(fingerprints.signature, None);
+    assert_eq!(related.ca_fingerprints.unwrap()[2], Some([9; 20]));
+    assert_eq!(related.generation_times.unwrap().decryption, Some(256));
+    assert!(
+        related
+            .password_status
+            .unwrap()
+            .signing_password_stays_verified
+    );
+}
+
+#[test]
+fn certificates_are_three_instances() {
+    let mut card = admin();
+    let object = DataObject::CardholderCertificate;
+    let choose = |occurrence| Command::select_data(object, occurrence).unwrap();
+    for (occurrence, value) in [
+        (Occurrence::First, &b"aut"[..]),
+        (Occurrence::Second, b"dec"),
+        (Occurrence::Third, b"sig"),
+    ] {
+        assert_eq!(status(&mut card, &choose(occurrence)), OK);
+        assert_eq!(put(&mut card, object, value), OK);
+    }
+    status(&mut card, &Command::select());
+    let next = Command::get_next_certificate();
+    assert_eq!(status(&mut card, &next), Status::ConditionsNotSatisfied);
+    assert_eq!(get(&mut card, object), b"aut");
+    assert_eq!(exchange(&mut card, &next), (b"dec".to_vec(), OK));
+    assert_eq!(exchange(&mut card, &next), (b"sig".to_vec(), OK));
+    assert_eq!(status(&mut card, &next), NOT_FOUND);
+    status(&mut card, &choose(Occurrence::Third));
+    assert_eq!(get(&mut card, object), b"sig");
+
+    // The longest certificate the card announces goes in and comes back; one byte more does not.
+    verify(&mut card, Password::Admin, b"12345678");
+    let long = [0x5A; 2000];
+    assert_eq!(put(&mut card, object, &long), OK);
+    assert_eq!(get(&mut card, object), long);
+    assert_eq!(put(&mut card, object, &[0x5A; 2001]), BAD_DATA);
+}
+
+#[test]
+fn generation_is_refused_unless_a_public_key_is_staged() {
+    let mut card = selected();
+    let generate = Command::generate_key(KeyRef::Signature);
+    let read = Command::read_public_key(KeyRef::Signature);
+    assert_eq!(status(&mut card, &read), NOT_FOUND);
+    assert_eq!(status(&mut card, &generate), DENIED);
+    verify(&mut card, Password::Admin, b"12345678");
+    assert_eq!(
+        refusal(&mut card, &generate),
+        NeedsCryptography::KeyGeneration
+    );
+    assert_eq!(
+        key_status(&mut card, KeyRef::Signature),
+        KeyStatus::NotPresent
+    );
+
+    let public = PublicKey::Rsa {
+        modulus: &N,
+        exponent: &E,
+    };
+    assert!(
+        card.stage_generated_key(KeyRef::Signature, PublicKey::Ec { point: &N })
+            .is_err()
+    );
+    card.stage_generated_key(KeyRef::Signature, public).unwrap();
+    let (data, done) = exchange(&mut card, &generate);
+    assert_eq!(done, OK);
+    assert_eq!(PublicKey::parse(&data).unwrap(), public);
+    assert_eq!(
+        key_status(&mut card, KeyRef::Signature),
+        KeyStatus::Generated
+    );
+    assert_eq!(
+        key_status(&mut card, KeyRef::Decryption),
+        KeyStatus::NotPresent
+    );
+    assert_eq!(exchange(&mut card, &read), (data, OK));
+    // The staged key served once.
+    assert_eq!(
+        refusal(&mut card, &generate),
+        NeedsCryptography::KeyGeneration
+    );
+}
+
+#[test]
+fn an_imported_key_reads_back_only_with_its_public_part() {
+    let mut card = selected();
+    let key = KeyRef::Decryption;
+    let read = Command::read_public_key(key);
+    assert_eq!(import(&mut card, key, &rsa_key(Some(&N))), DENIED);
+    verify(&mut card, Password::Admin, b"12345678");
+    // The default attributes want the modulus, and no other parts.
+    assert_eq!(import(&mut card, key, &rsa_key(None)), BAD_DATA);
+    assert_eq!(import(&mut card, key, &rsa_key(Some(&P))), BAD_DATA);
+    let crt = PrivateKey::Rsa {
+        e: &E,
+        p: &P,
+        q: &Q,
+        crt: Some(Crt {
+            pq: &P,
+            dp1: &P,
+            dq1: &Q,
+        }),
+        modulus: Some(&N),
+    };
+    assert_eq!(import(&mut card, key, &crt), BAD_DATA);
+    assert_eq!(key_status(&mut card, key), KeyStatus::NotPresent);
+    assert_eq!(import(&mut card, key, &rsa_key(Some(&N))), OK);
+    assert_eq!(key_status(&mut card, key), KeyStatus::Imported);
+    let (data, done) = exchange(&mut card, &read);
+    assert_eq!(done, OK);
+    let public = PublicKey::Rsa {
+        modulus: &N,
+        exponent: &E,
+    };
+    assert_eq!(PublicKey::parse(&data).unwrap(), public);
+
+    // Other attributes remove the key; the standard form brings no public part.
+    let standard = [0x01, 0x08, 0x00, 0x00, 0x20, 0x00];
+    let attributes = DataObject::AlgorithmAttributesDecryption;
+    assert_eq!(
+        put(&mut card, attributes, &[0x01, 0x04, 0x00, 0x00, 0x20, 0x00]),
+        BAD_DATA
+    );
+    assert_eq!(put(&mut card, attributes, &standard), OK);
+    assert_eq!(key_status(&mut card, key), KeyStatus::NotPresent);
+    assert_eq!(import(&mut card, key, &rsa_key(None)), OK);
+    assert_eq!(
+        refusal(&mut card, &read),
+        NeedsCryptography::PublicKeyDerivation
+    );
+}
+
+#[test]
+fn elliptic_curve_keys_round_trip() {
+    let mut card = admin();
+    let key = KeyRef::Authentication;
+    let attributes = [&[0x13][..], &P256, &[0xFF]].concat();
+    assert_eq!(
+        put(
+            &mut card,
+            DataObject::AlgorithmAttributesAuthentication,
+            &attributes
+        ),
+        OK
+    );
+    let mut point = [0x11; 65];
+    point[0] = 0x04;
+    let without = PrivateKey::Ec {
+        private: &[0x22; 32],
+        public: None,
+    };
+    assert_eq!(import(&mut card, key, &without), BAD_DATA);
+    let with = PrivateKey::Ec {
+        private: &[0x22; 32],
+        public: Some(&point),
+    };
+    assert_eq!(import(&mut card, key, &with), OK);
+    let (data, _) = exchange(&mut card, &Command::read_public_key(key));
+    assert_eq!(
+        PublicKey::parse(&data).unwrap(),
+        PublicKey::Ec { point: &point }
+    );
+}
+
+#[test]
+fn signing_checks_everything_and_then_refuses() {
+    let mut card = admin();
+    let sign = Command::sign(&[0x33; 51]).unwrap();
+    assert_eq!(status(&mut card, &sign), DENIED);
+    verify(&mut card, Password::User, b"123456");
+    // PW1 for other operations does not serve.
+    assert_eq!(status(&mut card, &sign), DENIED);
+    verify(&mut card, Password::UserSigning, b"123456");
+    assert_eq!(status(&mut card, &sign), NOT_FOUND);
+    import(&mut card, KeyRef::Signature, &rsa_key(Some(&N)));
+    verify(&mut card, Password::UserSigning, b"123456");
+    assert_eq!(refusal(&mut card, &sign), NeedsCryptography::Signature);
+    // One verification, one signature.
+    assert_eq!(status(&mut card, &sign), DENIED);
+    assert_eq!(put(&mut card, DataObject::PasswordStatus, &[0x01]), OK);
+    verify(&mut card, Password::UserSigning, b"123456");
+    assert_eq!(refusal(&mut card, &sign), NeedsCryptography::Signature);
+    assert_eq!(refusal(&mut card, &sign), NeedsCryptography::Signature);
+    // 40 % of 256 bytes is 102.
+    let long = Command::sign(&[0x33; 103]).unwrap();
+    assert_eq!(status(&mut card, &long), BAD_DATA);
+    let flag = DataObject::UserInteractionSignature;
+    assert_eq!(put(&mut card, flag, &[0x01, 0x20]), OK);
+    assert_eq!(status(&mut card, &sign), Status::SecurityRelatedIssue);
+    assert_eq!(put(&mut card, flag, &[0x02, 0x20]), OK);
+    assert_eq!(
+        put(&mut card, flag, &[0x00, 0x20]),
+        Status::ConditionsNotSatisfied
+    );
+}
+
+#[test]
+fn deciphering_and_authentication_follow_the_assigned_key() {
+    let mut card = admin();
+    let decipher = Command::decipher_rsa(&[0x44; 256]).unwrap();
+    let authenticate = Command::internal_authenticate(b"challenge").unwrap();
+    assert_eq!(status(&mut card, &decipher), DENIED);
+    assert_eq!(status(&mut card, &authenticate), DENIED);
+    import(&mut card, KeyRef::Decryption, &rsa_key(Some(&N)));
+    verify(&mut card, Password::User, b"123456");
+    assert_eq!(
+        refusal(&mut card, &decipher),
+        NeedsCryptography::Decipherment
+    );
+    assert_eq!(status(&mut card, &authenticate), NOT_FOUND);
+    let assign = Command::assign_key(
+        AssignableOperation::InternalAuthenticate,
+        KeyRef::Decryption,
+    );
+    assert_eq!(status(&mut card, &assign.unwrap()), OK);
+    assert_eq!(
+        refusal(&mut card, &authenticate),
+        NeedsCryptography::Authentication
+    );
+    let assign = Command::assign_key(AssignableOperation::Decipher, KeyRef::Authentication);
+    assert_eq!(status(&mut card, &assign.unwrap()), OK);
+    assert_eq!(status(&mut card, &decipher), NOT_FOUND);
+    // A SELECT puts the keys back.
+    status(&mut card, &Command::select());
+    verify(&mut card, Password::User, b"123456");
+    assert_eq!(
+        refusal(&mut card, &decipher),
+        NeedsCryptography::Decipherment
+    );
+    assert_eq!(status(&mut card, &authenticate), NOT_FOUND);
+}
+
+#[test]
+fn aes_needs_a_key_and_whole_blocks() {
+    let mut card = admin();
+    let encipher = Command::encipher_aes(&[0x55; 16]).unwrap();
+    let decipher = Command::decipher_aes(&[0x55; 32]).unwrap();
+    verify(&mut card, Password::User, b"123456");
+    assert_eq!(status(&mut card, &encipher), NOT_FOUND);
+    assert_eq!(put(&mut card, DataObject::AesKey, &[0x66; 15]), BAD_DATA);
+    assert_eq!(put(&mut card, DataObject::AesKey, &[0x66; 16]), OK);
+    assert_eq!(
+        refusal(&mut card, &encipher),
+        NeedsCryptography::Encipherment
+    );
+    assert_eq!(
+        refusal(&mut card, &decipher),
+        NeedsCryptography::Decipherment
+    );
+    let challenge = Command::get_challenge(NonZeroU16::new(8).unwrap());
+    assert_eq!(
+        refusal(&mut card, &challenge),
+        NeedsCryptography::RandomBytes
+    );
+}
+
+#[test]
+fn termination_and_activation_reset_the_card() {
+    let mut card = selected();
+    assert_eq!(status(&mut card, &Command::terminate()), DENIED);
+    // In the operational state ACTIVATE FILE changes nothing.
+    verify(&mut card, Password::Admin, b"12345678");
+    put(&mut card, DataObject::Name, b"Doe<<Jane");
+    assert_eq!(status(&mut card, &Command::activate()), OK);
+    assert_eq!(
+        get(&mut card, DataObject::CardholderRelatedData)[..2],
+        [0x5B, 0x09]
+    );
+
+    assert_eq!(status(&mut card, &Command::terminate()), OK);
+    let read = Command::get_data(DataObject::ApplicationIdentifier).unwrap();
+    assert_eq!(status(&mut card, &read), Status::ConditionsNotSatisfied);
+    card.reset();
+    assert_eq!(status(&mut card, &Command::select()), Status::Terminated);
+    assert_eq!(status(&mut card, &Command::activate()), OK);
+    assert_eq!(
+        get(&mut card, DataObject::CardholderRelatedData)[..2],
+        [0x5B, 0x00]
+    );
+}
+
+#[test]
+fn a_blocked_admin_password_leaves_termination_open() {
+    let mut card = selected();
+    for _ in 0..3 {
+        verify(&mut card, Password::Admin, b"00000000");
+    }
+    assert_eq!(verify(&mut card, Password::Admin, b"12345678"), BLOCKED);
+    assert_eq!(status(&mut card, &Command::terminate()), OK);
+    assert_eq!(status(&mut card, &Command::activate()), OK);
+    assert_eq!(verify(&mut card, Password::Admin, b"12345678"), OK);
+}

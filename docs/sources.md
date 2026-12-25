@@ -56,3 +56,42 @@ Inferred, not settled by the text:
 
 Left out of the typed values on purpose: the tags and the instruction the specification reserves for Yubico's
 attestation: Yubico's additions belong to `ybkit` (`PLAN.md`).
+
+Read for the emulated card (rung 3), 2026-12-25: chapter 2, §4.1.2, §4.1.3, §4.2, §4.3, §4.4.3, §4.4.4, chapter 5,
+chapter 6, §7.1, §7.2.1 to §7.2.18, §7.4, §7.7 to §7.9 through `primarysource`; the tables of §4.4.1 and §4.4.2 and the
+curve identifiers of chapter 10 from `pdftotext -raw` of the stored file.
+
+The emulated card takes these from the text, the first where it says two things:
+
+- GET DATA of a constructed object answers without the object's own tag and length, as the example of §7.2.6 does;
+  `7F49` has them.
+- §4.3.4 gives the resetting code at least 8 characters, so the card refuses a shorter one.
+
+Assumptions of the emulated card. The text does not settle these; each is a choice, not something a card was seen to do:
+
+- Before SELECT, and after TERMINATE DF, every other command (ACTIVATE FILE excepted once terminated) answers `6985`.
+- SELECT takes the application identifier or any prefix of it of at least 6 bytes, answers with no data and forgets
+  every verification, also when it answers `6A82`.
+- A wrong password, of whatever length, costs a try, answers `6982` and ends that verification; a password that blocks
+  ends both uses of PW1. CHANGE REFERENCE DATA ends the verification of the password it names, and RESET RETRY COUNTER
+  that of PW1. A correct old password with a new one of a wrong length answers `6A80` and leaves the counter at 3.
+- A signature attempt that passes the access check uses up a single-use PW1 (`81`), whatever its outcome.
+- A command of a wrong length or with data where none belongs answers `6700`, wrong parameter bytes `6B00`, data that
+  does not fit `6A80`, an object, key or function the card does not have `6A88`, GET RESPONSE with nothing left and
+  GET NEXT DATA without a current certificate `6985`.
+- An answer is cut at the expected length and at 2046 bytes; the second byte of `61xx` is `00` when 256 bytes or more
+  are left, and any other command drops them. Without an expected length nothing is sent but `61xx`.
+- Other algorithm attributes remove the key of that reference; fingerprints and generation times stay.
+- An imported key needs exactly the parts its attributes name, in the order of the tags. Only the public parts are kept.
+  A point is `04`, x and y; the field sizes are read from the curve names of chapter 10.
+- Deciphering with an ECDH key takes the cipher data object; internal authentication with one answers `6985`.
+- An enabled user interaction flag answers `6600`, since nobody presses the button. The second byte of a flag must be
+  the button, `20`.
+- The secure messaging keys and certificate are not there (`6A88`); of the AES key only its presence is kept.
+
+The card's own choices, within what the text allows: version 3.4, manufacturer `FFFF` (one of the two values reserved
+for test purposes) and serial number `EMUL`; a button; commands and answers of at most 2048 bytes; certificates of at
+most 2000 bytes; other objects without a length of their own at most 255; passwords at most 127; RSA with 2048 bits and
+the six curves of chapter 10; extended capabilities without secure messaging, GET CHALLENGE and PIN block format 2.
+The staged public key of `EmulatedCard::stage_generated_key` is not in the specification: it stands in for the key
+generation the card does not do.
