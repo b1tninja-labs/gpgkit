@@ -43,3 +43,45 @@ impl fmt::Display for FrameError {
 }
 
 impl Error for FrameError {}
+
+/// Why the data field of an answer is not the object asked for. None of these carry the bytes that were offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParseError {
+    /// The data ends before a tag, a length or a value does.
+    Truncated,
+    /// A tag of more than two bytes.
+    Tag,
+    /// A length field in none of the three forms the specification gives.
+    LengthField,
+    /// Bytes follow the object that should end the answer.
+    Trailing,
+    /// The object with this tag is not there.
+    Missing(u16),
+    /// The object with this tag is there more than once.
+    Duplicate(u16),
+    /// The object with this tag has a length the specification does not allow.
+    Length(u16),
+    /// The object with this tag holds a value or a structure the specification does not define.
+    Value(u16),
+    /// The answer of PSO: ENCIPHER is not the AES padding indicator and whole blocks.
+    Cryptogram,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("the data ends inside a data object"),
+            Self::Tag => f.write_str("a tag of more than two bytes"),
+            Self::LengthField => f.write_str("a length field of an unknown form"),
+            Self::Trailing => f.write_str("bytes after the data object"),
+            Self::Missing(tag) => write!(f, "data object {tag:04X} is missing"),
+            Self::Duplicate(tag) => write!(f, "data object {tag:04X} is there twice"),
+            Self::Length(tag) => write!(f, "data object {tag:04X} has a wrong length"),
+            Self::Value(tag) => write!(f, "data object {tag:04X} has an undefined content"),
+            Self::Cryptogram => f.write_str("not an AES cryptogram with its indicator byte"),
+        }
+    }
+}
+
+impl Error for ParseError {}

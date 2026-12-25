@@ -1,25 +1,39 @@
 //! `GnuPG` and `OpenPGP` card protocols as typed, I/O-free Rust
 //!
-//! So far this holds the identifiers of the `OpenPGP` card application and the framing of its commands and answers,
-//! after version 3.4.1 of its specification (`docs/sources.md`). Nothing here talks to a card.
+//! So far this holds the identifiers of the `OpenPGP` card application, the framing of its commands and answers and
+//! parsers for the data objects in those answers, after version 3.4.1 of its specification (`docs/sources.md`). Nothing here talks to a card.
 
 mod aid;
+mod algorithm;
 mod command;
+mod data;
 mod error;
+mod historical;
 mod instruction;
+mod kdf;
 mod key;
+mod public_key;
 mod response;
 mod status;
 mod tag;
 mod tlv;
 
 pub use aid::{APPLICATION_AID, AidError, ApplicationId};
+pub use algorithm::{AlgorithmAttributes, AlgorithmInformation, EcUse, RsaImportFormat};
 pub use command::{
     AssignableOperation, ChangeablePassword, Command, Encoding, Occurrence, Password,
 };
-pub use error::FrameError;
+pub use data::{
+    ApplicationRelatedData, CardholderData, ExtendedCapabilities, ExtendedLength, Fingerprint,
+    GeneralFeatures, KeyInformation, KeyStatus, PasswordFormat, PasswordStatus, PerKey,
+    SecureMessagingAlgorithm, SecuritySupport, Sex, TouchPolicy, UserInteraction, aes_cryptogram,
+};
+pub use error::{FrameError, ParseError};
+pub use historical::{CardCapabilities, CardServiceData, HistoricalBytes, LifeCycle};
 pub use instruction::Instruction;
+pub use kdf::{Kdf, KdfAlgorithm, KdfHash};
 pub use key::{Crt, KeyRef, PrivateKey};
+pub use public_key::PublicKey;
 pub use response::Response;
 pub use status::Status;
 pub use tag::DataObject;
