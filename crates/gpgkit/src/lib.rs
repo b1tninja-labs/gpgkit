@@ -19,6 +19,7 @@ mod response;
 mod status;
 mod tag;
 mod tlv;
+mod transfer;
 
 pub use aid::{APPLICATION_AID, AidError, ApplicationId};
 pub use algorithm::{AlgorithmAttributes, AlgorithmInformation, EcUse, RsaImportFormat};
@@ -40,6 +41,7 @@ pub use public_key::PublicKey;
 pub use response::Response;
 pub use status::Status;
 pub use tag::DataObject;
+pub use transfer::TransferLimits;
 
 /// The name of this crate, as Cargo knows it.
 #[must_use]

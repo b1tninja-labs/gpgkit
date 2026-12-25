@@ -1,16 +1,25 @@
-//! Command framing (specification sections 7.1, 7.2 and 7.4).
+//! Command framing (specification sections 7.1, 7.2, 7.4 and 7.7).
 //!
-//! Every command is built with the class byte for no secure messaging and no chaining.
+//! No command is built with secure messaging.
 
 use std::fmt;
 use std::num::NonZeroU16;
 
 use crate::key::{KeyRef, PrivateKey};
 use crate::tlv;
-use crate::{APPLICATION_AID, DataObject, FrameError, Instruction};
+use crate::{
+    APPLICATION_AID, AlgorithmAttributes, DataObject, FrameError, Instruction, TransferLimits,
+};
 
 /// The class byte: no secure messaging, last or only command of a chain.
 const CLASS: u8 = 0x00;
+
+/// The class byte: no secure messaging, not the last command of a chain.
+const CLASS_CHAINED: u8 = 0x10;
+
+/// The most data bytes a short and an extended length field name.
+const SHORT_DATA: usize = 0xFF;
+const EXTENDED_DATA: usize = 0xFFFF;
 
 /// How the length fields of a command are coded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,16 +203,23 @@ impl Command {
 
     /// PUT DATA. An empty value deletes the content of an object of variable length.
     ///
-    /// The value's length and coding are not checked. Writing algorithm attributes, the AES key or a secure
-    /// messaging key replaces or removes a key: see [`Command::destroys_key`].
+    /// The length is checked where the specification fixes it, the coding is not. The maximum lengths a card announces
+    /// for itself (certificate, login data and the other objects without a length of their own) are not checked.
+    ///
+    /// Writing algorithm attributes, the AES key or a secure messaging key replaces or removes a key: see
+    /// [`Command::destroys_key`].
     ///
     /// # Errors
     ///
-    /// [`FrameError::NotWritable`] for an object the specification does not list for PUT DATA with a value. The
-    /// extended header list is written by [`Command::import_key`].
+    /// [`FrameError::NotWritable`] for an object the specification does not list for PUT DATA with a value (the
+    /// extended header list is written by [`Command::import_key`]) and [`FrameError::ValueLength`] for a value of a
+    /// length the specification does not allow.
     pub fn put_data(object: DataObject, value: &[u8]) -> Result<Self, FrameError> {
         if !writable(object) {
             return Err(FrameError::NotWritable(object));
+        }
+        if !allowed_length(object, value) {
+            return Err(FrameError::ValueLength(object));
         }
         Ok(Self::tagged(
             Instruction::PutData,
@@ -215,12 +231,21 @@ impl Command {
 
     /// PUT DATA with the odd instruction byte: imports a private key, replacing the one in its place.
     ///
-    /// The lengths of the parts are not checked against the card's algorithm attributes.
+    /// The parts are checked against the card's algorithm attributes for this key: which parts there are and, for RSA
+    /// and for the curves of the specification's annex, their lengths. Nothing is checked for an algorithm the
+    /// specification does not describe, nor any length for a curve its annex does not list.
     ///
     /// # Errors
     ///
-    /// [`FrameError::Empty`] for an empty part and [`FrameError::TooLong`] for more than a length field holds.
-    pub fn import_key(key: KeyRef, private: &PrivateKey<'_>) -> Result<Self, FrameError> {
+    /// [`FrameError::Empty`] for an empty part, [`FrameError::KeyForm`] for parts other than the attributes ask for,
+    /// [`FrameError::PartLength`] for a part of a wrong length and [`FrameError::TooLong`] for more than a length
+    /// field holds.
+    pub fn import_key(
+        key: KeyRef,
+        private: &PrivateKey<'_>,
+        attributes: &AlgorithmAttributes<'_>,
+    ) -> Result<Self, FrameError> {
+        private.check(attributes)?;
         Ok(Self::new(
             Instruction::PutDataOdd,
             0x3F,
@@ -526,19 +551,89 @@ impl Command {
 
     /// The command as bytes: class, instruction, both parameters, then the length fields and data there are.
     ///
+    /// This is always one command; [`Command::frame`] splits long data for a card that takes a chain.
+    ///
     /// # Errors
     ///
-    /// [`FrameError::TooLong`] if the data or the expected length does not fit the chosen [`Encoding`]. Command
-    /// chaining is not built.
+    /// [`FrameError::TooLong`] if the data or the expected length does not fit the chosen [`Encoding`].
     pub fn encode(&self, encoding: Encoding) -> Result<Vec<u8>, FrameError> {
-        let mut out = vec![CLASS, self.instruction.code(), self.p1, self.p2];
+        self.write(CLASS, &self.data, self.expect, encoding)
+    }
+
+    /// The command as the card takes it: one command, or a chain to be sent in this order. Stop a chain at the first
+    /// status word that is not success.
+    ///
+    /// One short command is used if the data and the expected length fit it, else one command with extended length
+    /// fields if the card takes them, else a chain if the card takes one. No command is longer than the card's
+    /// reported maximum. Only the last command of a chain asks for an answer.
+    ///
+    /// The bytes are as secret as the data, and their `Debug` output shows them.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameError::TooLong`] if the card takes neither form of the command.
+    pub fn frame(&self, limits: &TransferLimits) -> Result<Vec<Vec<u8>>, FrameError> {
+        let most = limits.max_command.map_or(usize::MAX, usize::from);
+        let single = |encoding| {
+            self.encode(encoding)
+                .ok()
+                .filter(|bytes| bytes.len() <= most)
+        };
+        if let Some(bytes) = single(Encoding::Short) {
+            return Ok(vec![bytes]);
+        }
+        if limits.extended {
+            if let Some(bytes) = single(Encoding::Extended) {
+                return Ok(vec![bytes]);
+            }
+        }
+        if !limits.chaining || self.data.is_empty() {
+            return Err(FrameError::TooLong);
+        }
+        // For each form: the longest data field, the header with its length field and the expected length field.
+        // Extended fields are worth their bytes only if a data field can then be longer than a short one.
+        let (encoding, field, header, tail) = if limits.extended && most > 7 + SHORT_DATA {
+            (Encoding::Extended, EXTENDED_DATA, 7, 2)
+        } else {
+            (Encoding::Short, SHORT_DATA, 5, 1)
+        };
+        let tail = if self.expect == Expect::Nothing {
+            0
+        } else {
+            tail
+        };
+        let block = field.min(most.saturating_sub(header));
+        let last = field.min(most.saturating_sub(header + tail));
+        if last == 0 {
+            return Err(FrameError::TooLong);
+        }
+        let mut rest = self.data.as_slice();
+        let mut chain = Vec::new();
+        while rest.len() > last {
+            // The last command must still carry data.
+            let (part, after) = rest.split_at(block.min(rest.len() - 1));
+            chain.push(self.write(CLASS_CHAINED, part, Expect::Nothing, encoding)?);
+            rest = after;
+        }
+        chain.push(self.write(CLASS, rest, self.expect, encoding)?);
+        Ok(chain)
+    }
+
+    fn write(
+        &self,
+        class: u8,
+        data: &[u8],
+        expect: Expect,
+        encoding: Encoding,
+    ) -> Result<Vec<u8>, FrameError> {
+        let mut out = vec![class, self.instruction.code(), self.p1, self.p2];
         match encoding {
             Encoding::Short => {
-                if !self.data.is_empty() {
-                    out.push(u8::try_from(self.data.len()).map_err(|_| FrameError::TooLong)?);
-                    out.extend_from_slice(&self.data);
+                if !data.is_empty() {
+                    out.push(u8::try_from(data.len()).map_err(|_| FrameError::TooLong)?);
+                    out.extend_from_slice(data);
                 }
-                match self.expect {
+                match expect {
                     Expect::Nothing => {}
                     Expect::Maximum => out.push(0x00),
                     Expect::Exactly(length) => {
@@ -547,20 +642,20 @@ impl Command {
                 }
             }
             Encoding::Extended => {
-                if !self.data.is_empty() {
-                    let length = u16::try_from(self.data.len()).map_err(|_| FrameError::TooLong)?;
+                if !data.is_empty() {
+                    let length = u16::try_from(data.len()).map_err(|_| FrameError::TooLong)?;
                     out.push(0x00);
                     out.extend_from_slice(&length.to_be_bytes());
-                    out.extend_from_slice(&self.data);
+                    out.extend_from_slice(data);
                 }
-                let expected = match self.expect {
+                let expected = match expect {
                     Expect::Nothing => None,
                     Expect::Maximum => Some(0),
                     Expect::Exactly(length) => Some(length.get()),
                 };
                 if let Some(expected) = expected {
                     // Without a data field the leading zero byte has not been written yet.
-                    if self.data.is_empty() {
+                    if data.is_empty() {
                         out.push(0x00);
                     }
                     out.extend_from_slice(&expected.to_be_bytes());
@@ -640,6 +735,40 @@ pub(crate) const fn writable(object: DataObject) -> bool {
             | D::Kdf
             | D::SecureMessagingCertificate
     )
+}
+
+/// Whether PUT DATA takes a value of this length (sections 4.4.2, 4.4.3.3 to 4.4.3.6 and 4.4.3.9). Objects whose
+/// length the specification leaves open, or to the card, pass.
+fn allowed_length(object: DataObject, value: &[u8]) -> bool {
+    use DataObject as D;
+    let length = value.len();
+    match object {
+        D::Name => length <= 39,
+        D::LanguagePreferences => length <= 8 && length % 2 == 0,
+        D::Sex => length == 1,
+        D::PasswordStatus => length == 1 || length == 4,
+        D::FingerprintSignature
+        | D::FingerprintDecryption
+        | D::FingerprintAuthentication
+        | D::CaFingerprint1
+        | D::CaFingerprint2
+        | D::CaFingerprint3 => length == 20,
+        D::GenerationTimeSignature
+        | D::GenerationTimeDecryption
+        | D::GenerationTimeAuthentication => length == 4,
+        D::SecureMessagingEncryptionKey | D::SecureMessagingMacKey | D::AesKey => {
+            matches!(length, 0 | 16 | 32)
+        }
+        D::ResettingCode => length == 0 || length >= 8,
+        D::UserInteractionSignature
+        | D::UserInteractionDecryption
+        | D::UserInteractionAuthentication => length == 2,
+        // RSA attributes are the algorithm identifier and five bytes.
+        D::AlgorithmAttributesSignature
+        | D::AlgorithmAttributesDecryption
+        | D::AlgorithmAttributesAuthentication => value.first() != Some(&0x01) || length == 6,
+        _ => true,
+    }
 }
 
 /// Whether writing the object with this tag replaces or removes a key.

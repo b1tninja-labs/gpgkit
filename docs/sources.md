@@ -27,6 +27,35 @@ Read for the data object parsers (rung 2), 2026-12-24, from `pdftotext -raw` of 
 blocks of chapter 7. The `-layout` output of the §4.4.1 table was looked at too; it does not show which objects sit
 inside the discretionary data objects (`73`).
 
+Read for chaining and lengths (rung 2), 2026-12-25, through `primarysource` `gnupg read`: §4.1.3.1, §4.3.2, §4.3.4,
+§4.4.2, §4.4.3.1, §4.4.3.3 to §4.4.3.7, §4.4.3.9, §4.4.3.10, §4.4.3.12, §4.4.4, §6.1, §6.2, §7.2 (searched for the
+class bytes and the public key formats), §7.3, §7.4, §7.7 and chapter 10. §7.4 gives the class bytes of a chain (`10`,
+last `00`), so `ISO 7816-4` was not needed for them.
+
+Chosen where the card text does not settle chaining and extended length:
+
+- §7.7 asks for data fields as long as the card's maximum input buffer, and in the next sentence for whole commands no
+  longer than it. No command is longer than the maximum of `7F66`.
+- Without `7F66`, §4.1.3.1 assumes "256 (dec.) bytes (short length)": read as the limits of the short fields, a data
+  field of at most 255 bytes, not as a count of the whole command.
+- The extended fields are used only with both the capability bit of §6.1 and `7F66`, which §6.1 requires with it.
+- Commands of a chain before the last carry no expected length field, and the last one carries at least one data byte.
+  The text shows neither.
+- Any command with data may be chained: no command block of §7.2 says which may.
+
+Chosen for the lengths of §4.4.2 and §4.4.3.12:
+
+- An empty value is accepted for `D1`, `D2` and `D5` (16 or 32 bytes otherwise): §4.4.2 speaks of deleting both secure
+  messaging keys through `F4`, and does not say which objects can be emptied.
+- `C1` to `C3` are checked only for RSA (§4.4.3.9: six bytes).
+- The public exponent may be shorter than the length the attributes give (§4.4.3.12 requires `010001` to be accepted).
+  The primes and the modulus are exact. The three further CRT values are at most as long as a prime, which follows from
+  the arithmetic; the text gives no length.
+- Which parts an import has (CRT values, modulus, public key) must match the attributes exactly, from the text on
+  stripping unnecessary objects.
+- An elliptic curve private key is as long as the field of the prime in chapter 10. A public key is `z+1`, `2z` or
+  `2z+1` bytes: §7.2.14 gives `2z or z+1` and also the format `04 || x || y`.
+
 The specification says two things, or a wrong one, in these places:
 
 - §4.4.1 says a constructed object is returned with its tag and length; the example of §7.2.6 for `65` has neither.

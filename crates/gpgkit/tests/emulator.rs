@@ -7,10 +7,10 @@ use std::num::NonZeroU16;
 use gpgkit::{
     AlgorithmAttributes, AlgorithmInformation, ApplicationId, ApplicationRelatedData,
     AssignableOperation, CardholderData, ChangeablePassword, Command, Crt, DataObject, EcUse,
-    EmulatedCard, Encoding, ExtendedLength, GeneralFeatures, HistoricalBytes, Kdf, KdfAlgorithm,
-    KeyInformation, KeyRef, KeyStatus, LifeCycle, NeedsCryptography, Occurrence, Password,
-    PasswordStatus, PrivateKey, PublicKey, Response, RsaImportFormat, SecuritySupport, Status,
-    TouchPolicy, UserInteraction,
+    EmulatedCard, Encoding, ExtendedLength, FrameError, GeneralFeatures, HistoricalBytes, Kdf,
+    KdfAlgorithm, KeyInformation, KeyRef, KeyStatus, LifeCycle, NeedsCryptography, Occurrence,
+    Password, PasswordStatus, PrivateKey, PublicKey, Response, RsaImportFormat, SecuritySupport,
+    Status, TouchPolicy, UserInteraction,
 };
 
 const OK: Status = Status::Success;
@@ -69,6 +69,17 @@ fn put(card: &mut EmulatedCard, object: DataObject, value: &[u8]) -> Status {
     status(card, &Command::put_data(object, value).unwrap())
 }
 
+/// A value the client refuses to build a command for, sent to the card all the same: both must refuse it.
+fn put_refused(card: &mut EmulatedCard, object: DataObject, value: &[u8]) -> Status {
+    assert_eq!(
+        Command::put_data(object, value).unwrap_err(),
+        FrameError::ValueLength(object)
+    );
+    let [p1, p2] = object.tag().to_be_bytes();
+    let length = u8::try_from(value.len()).unwrap();
+    raw(card, &[&[0x00, 0xDA, p1, p2, length], value].concat()).1
+}
+
 fn verify(card: &mut EmulatedCard, password: Password, value: &[u8]) -> Status {
     status(card, &Command::verify(password, value).unwrap())
 }
@@ -104,8 +115,13 @@ fn rsa_key(modulus: Option<&[u8]>) -> PrivateKey<'_> {
     }
 }
 
+/// Imports without the client's own checks, so that it is the card that judges the parts.
 fn import(card: &mut EmulatedCard, key: KeyRef, private: &PrivateKey<'_>) -> Status {
-    status(card, &Command::import_key(key, private).unwrap())
+    let unchecked = AlgorithmAttributes::Other { id: 0, rest: &[] };
+    status(
+        card,
+        &Command::import_key(key, private, &unchecked).unwrap(),
+    )
 }
 
 #[test]
@@ -341,7 +357,7 @@ fn passwords_are_changed_and_unblocked() {
     );
     verify(&mut card, Password::Admin, b"12345678");
     assert_eq!(
-        put(&mut card, DataObject::ResettingCode, b"short"),
+        put_refused(&mut card, DataObject::ResettingCode, b"short"),
         BAD_DATA
     );
     assert_eq!(put(&mut card, DataObject::ResettingCode, b"fake-code"), OK);
@@ -389,9 +405,12 @@ fn cardholder_data_round_trips() {
     assert_eq!(put(&mut card, DataObject::LanguagePreferences, b"ende"), OK);
     assert_eq!(put(&mut card, DataObject::Sex, &[0x32]), OK);
     assert_eq!(put(&mut card, DataObject::Sex, &[0x33]), BAD_DATA);
-    assert_eq!(put(&mut card, DataObject::Name, &[b'a'; 40]), BAD_DATA);
     assert_eq!(
-        put(&mut card, DataObject::LanguagePreferences, b"end"),
+        put_refused(&mut card, DataObject::Name, &[b'a'; 40]),
+        BAD_DATA
+    );
+    assert_eq!(
+        put_refused(&mut card, DataObject::LanguagePreferences, b"end"),
         BAD_DATA
     );
     let data = get(&mut card, DataObject::CardholderRelatedData);
@@ -428,7 +447,7 @@ fn fingerprints_times_and_status_bytes_are_kept() {
         OK
     );
     assert_eq!(
-        put(&mut card, DataObject::FingerprintSignature, &[1; 19]),
+        put_refused(&mut card, DataObject::FingerprintSignature, &[1; 19]),
         BAD_DATA
     );
     assert_eq!(put(&mut card, DataObject::PasswordStatus, &[0x01]), OK);
@@ -683,7 +702,10 @@ fn aes_needs_a_key_and_whole_blocks() {
     let decipher = Command::decipher_aes(&[0x55; 32]).unwrap();
     verify(&mut card, Password::User, b"123456");
     assert_eq!(status(&mut card, &encipher), NOT_FOUND);
-    assert_eq!(put(&mut card, DataObject::AesKey, &[0x66; 15]), BAD_DATA);
+    assert_eq!(
+        put_refused(&mut card, DataObject::AesKey, &[0x66; 15]),
+        BAD_DATA
+    );
     assert_eq!(put(&mut card, DataObject::AesKey, &[0x66; 16]), OK);
     assert_eq!(
         refusal(&mut card, &encipher),

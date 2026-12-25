@@ -17,6 +17,12 @@ pub enum FrameError {
     Occurrence,
     /// The signature key cannot be given to another operation.
     NotAssignable,
+    /// The specification does not allow a value of this length for this object.
+    ValueLength(DataObject),
+    /// The private key has other parts than the card's algorithm attributes ask for.
+    KeyForm,
+    /// The private key part with this tag has a length the card's algorithm attributes do not allow.
+    PartLength(u16),
     /// A field that must have content is empty.
     Empty,
     /// The input is not a whole number of AES blocks.
@@ -34,6 +40,9 @@ impl fmt::Display for FrameError {
             Self::NotWritable(object) => write!(f, "PUT DATA does not write {object:?}"),
             Self::Occurrence => f.write_str("this data object has one instance only"),
             Self::NotAssignable => f.write_str("the signature key cannot be reassigned"),
+            Self::ValueLength(object) => write!(f, "wrong length for {object:?}"),
+            Self::KeyForm => f.write_str("the key parts do not match the algorithm attributes"),
+            Self::PartLength(tag) => write!(f, "key part {tag:02X} has a wrong length"),
             Self::Empty => f.write_str("a required field is empty"),
             Self::BlockLength => f.write_str("not a whole number of AES blocks"),
             Self::TooLong => f.write_str("too long for the length field"),
