@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use crate::FrameError;
 use crate::tlv;
+use crate::{AlgorithmAttributes, FrameError, RsaImportFormat};
 
 /// One of the application's three keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,7 +91,108 @@ impl fmt::Debug for PrivateKey<'_> {
     }
 }
 
+/// The field size in bytes of the curves in the specification's annex (chapter 10), by object identifier.
+fn field_size(oid: &[u8]) -> Option<usize> {
+    match oid {
+        // ansix9p256r1 and brainpoolP256r1.
+        [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+        | [0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07] => Some(32),
+        // ansix9p384r1 and brainpoolP384r1.
+        [0x2B, 0x81, 0x04, 0x00, 0x22] | [0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0B] => {
+            Some(48)
+        }
+        // ansix9p521r1.
+        [0x2B, 0x81, 0x04, 0x00, 0x23] => Some(66),
+        // brainpoolP512r1.
+        [0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0D] => Some(64),
+        _ => None,
+    }
+}
+
+/// A part with the tag it has in the private key template, refused unless its length passes.
+fn part(tag: u16, value: &[u8], passes: impl Fn(usize) -> bool) -> Result<(), FrameError> {
+    if value.is_empty() {
+        return Err(FrameError::Empty);
+    }
+    if !passes(value.len()) {
+        return Err(FrameError::PartLength(tag));
+    }
+    Ok(())
+}
+
 impl PrivateKey<'_> {
+    /// Whether these are the parts the algorithm attributes ask for, with their lengths (sections 4.4.3.9 and
+    /// 4.4.3.12).
+    pub(crate) fn check(&self, attributes: &AlgorithmAttributes<'_>) -> Result<(), FrameError> {
+        match (*attributes, *self) {
+            (
+                AlgorithmAttributes::Rsa {
+                    modulus_bits,
+                    exponent_bits,
+                    import,
+                },
+                Self::Rsa {
+                    e,
+                    p,
+                    q,
+                    crt,
+                    modulus,
+                },
+            ) => {
+                let (with_crt, with_modulus) = match import {
+                    RsaImportFormat::Standard => (false, false),
+                    RsaImportFormat::StandardWithModulus => (false, true),
+                    RsaImportFormat::Crt => (true, false),
+                    RsaImportFormat::CrtWithModulus => (true, true),
+                };
+                if crt.is_some() != with_crt || modulus.is_some() != with_modulus {
+                    return Err(FrameError::KeyForm);
+                }
+                let exponent = usize::from(exponent_bits).div_ceil(8);
+                let prime = usize::from(modulus_bits).div_ceil(16);
+                let whole = usize::from(modulus_bits).div_ceil(8);
+                part(0x91, e, |length| length <= exponent)?;
+                part(0x92, p, |length| length == prime)?;
+                part(0x93, q, |length| length == prime)?;
+                if let Some(Crt { pq, dp1, dq1 }) = crt {
+                    // Each is reduced by a prime or by one less, so it is no longer than a prime.
+                    part(0x94, pq, |length| length <= prime)?;
+                    part(0x95, dp1, |length| length <= prime)?;
+                    part(0x96, dq1, |length| length <= prime)?;
+                }
+                if let Some(n) = modulus {
+                    part(0x97, n, |length| length == whole)?;
+                }
+                Ok(())
+            }
+            (
+                AlgorithmAttributes::Ec {
+                    oid,
+                    import_with_public_key,
+                    ..
+                },
+                Self::Ec { private, public },
+            ) => {
+                if public.is_some() != import_with_public_key {
+                    return Err(FrameError::KeyForm);
+                }
+                let Some(size) = field_size(oid) else {
+                    return Ok(());
+                };
+                part(0x92, private, |length| length == size)?;
+                if let Some(point) = public {
+                    // The text gives a point 2z or z+1 bytes, and 2z+1 in the format with the leading 04.
+                    part(0x99, point, |length| {
+                        length == size + 1 || length == 2 * size || length == 2 * size + 1
+                    })?;
+                }
+                Ok(())
+            }
+            (AlgorithmAttributes::Other { .. }, _) => Ok(()),
+            _ => Err(FrameError::KeyForm),
+        }
+    }
+
     /// The extended header list: the key's template, the tags and lengths of the parts, then the parts themselves.
     pub(crate) fn header_list(&self, key: KeyRef) -> Result<Vec<u8>, FrameError> {
         let parts: Vec<(u16, &[u8])> = match *self {

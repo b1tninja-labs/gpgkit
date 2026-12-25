@@ -4,9 +4,40 @@
 use std::num::NonZeroU16;
 
 use gpgkit::{
-    AssignableOperation, ChangeablePassword, Command, Crt, DataObject, Encoding, FrameError,
-    KeyRef, Occurrence, Password, PrivateKey, Response, Status,
+    AlgorithmAttributes, ApplicationRelatedData, AssignableOperation, CardCapabilities,
+    ChangeablePassword, Command, Crt, DataObject, EcUse, Encoding, ExtendedLength, FrameError,
+    KeyRef, Occurrence, Password, PrivateKey, Response, RsaImportFormat, Status, TransferLimits,
 };
+
+/// Attributes of an algorithm the specification does not describe: no part of a key is checked against them.
+const UNCHECKED: AlgorithmAttributes<'static> = AlgorithmAttributes::Other {
+    id: 0x16,
+    rest: &[],
+};
+
+/// A value of a length PUT DATA takes for this object.
+fn value_for(object: DataObject) -> Vec<u8> {
+    use DataObject as D;
+    let length = match object {
+        D::LanguagePreferences
+        | D::UserInteractionSignature
+        | D::UserInteractionDecryption
+        | D::UserInteractionAuthentication => 2,
+        D::FingerprintSignature
+        | D::FingerprintDecryption
+        | D::FingerprintAuthentication
+        | D::CaFingerprint1
+        | D::CaFingerprint2
+        | D::CaFingerprint3 => 20,
+        D::GenerationTimeSignature
+        | D::GenerationTimeDecryption
+        | D::GenerationTimeAuthentication => 4,
+        D::SecureMessagingEncryptionKey | D::SecureMessagingMacKey | D::AesKey => 16,
+        D::ResettingCode => 8,
+        _ => 1,
+    };
+    vec![0x31; length]
+}
 
 fn short(command: &Command) -> Vec<u8> {
     command
@@ -86,7 +117,7 @@ fn get_and_put_reach_exactly_the_listed_objects() {
     assert_eq!(gets, read);
     let puts: Vec<u16> = objects
         .iter()
-        .filter(|&&object| Command::put_data(object, &[1]).is_ok())
+        .filter(|&&object| Command::put_data(object, &value_for(object)).is_ok())
         .map(|object| object.tag())
         .collect();
     assert_eq!(puts, written);
@@ -247,14 +278,14 @@ fn a_private_key_goes_in_an_extended_header_list() {
         0x97, 0x01, // tags and lengths
         0x5F, 0x48, 0x09, 0x01, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, // values
     ];
-    let command = Command::import_key(KeyRef::Signature, &rsa).unwrap();
+    let command = Command::import_key(KeyRef::Signature, &rsa, &UNCHECKED).unwrap();
     assert_eq!(short(&command), expected);
 
     let ec = PrivateKey::Ec {
         private: &[0x0A, 0x0B],
         public: Some(&[0x04]),
     };
-    let command = Command::import_key(KeyRef::Authentication, &ec).unwrap();
+    let command = Command::import_key(KeyRef::Authentication, &ec, &UNCHECKED).unwrap();
     assert_eq!(
         short(&command),
         [
@@ -267,7 +298,7 @@ fn a_private_key_goes_in_an_extended_header_list() {
         public: None,
     };
     assert_eq!(
-        Command::import_key(KeyRef::Decryption, &empty),
+        Command::import_key(KeyRef::Decryption, &empty, &UNCHECKED),
         Err(FrameError::Empty)
     );
 }
@@ -286,7 +317,7 @@ fn object_lengths_grow_with_the_value() {
             private: &private,
             public: None,
         };
-        let bytes = Command::import_key(KeyRef::Signature, &key)
+        let bytes = Command::import_key(KeyRef::Signature, &key, &UNCHECKED)
             .unwrap()
             .encode(Encoding::Extended)
             .unwrap();
@@ -353,7 +384,7 @@ fn commands_that_consume_a_retry_or_destroy_a_key_are_marked() {
 
     let mut destroying = vec![
         Command::generate_key(KeyRef::Signature),
-        Command::import_key(KeyRef::Signature, &key).unwrap(),
+        Command::import_key(KeyRef::Signature, &key, &UNCHECKED).unwrap(),
         Command::terminate(),
         Command::activate(),
     ];
@@ -395,7 +426,7 @@ fn commands_that_consume_a_retry_or_destroy_a_key_are_marked() {
     ];
     for object in (0..=u16::MAX).filter_map(DataObject::from_tag) {
         if !key_objects.contains(&object) {
-            harmless.extend(Command::put_data(object, &[1]).ok());
+            harmless.extend(Command::put_data(object, &value_for(object)).ok());
         }
     }
     for command in &harmless {
@@ -424,7 +455,7 @@ fn debug_output_shows_no_data() {
         format!("{:?}", Command::verify(Password::Admin, &secret).unwrap()),
         format!(
             "{:#?}",
-            Command::import_key(KeyRef::Signature, &key).unwrap()
+            Command::import_key(KeyRef::Signature, &key, &UNCHECKED).unwrap()
         ),
         format!("{key:?}"),
         format!("{:?}", Response::parse(&answer).unwrap()),
@@ -459,4 +490,291 @@ fn answers_split_into_data_and_status() {
 
     assert_eq!(Response::parse(&[0x90]), Err(FrameError::ShortResponse));
     assert_eq!(Response::parse(&[]), Err(FrameError::ShortResponse));
+}
+
+/// Card capabilities with the chaining bit, the extended length bit, both or neither.
+fn limits(chaining: bool, extended: bool, max_command: Option<u16>) -> TransferLimits {
+    let third = (u8::from(chaining) << 7) | (u8::from(extended) << 6);
+    TransferLimits::new(
+        Some(CardCapabilities([0, 0, third])),
+        max_command.map(|max_command| ExtendedLength {
+            max_command,
+            max_response: 0x0800,
+        }),
+    )
+}
+
+fn counting(length: usize) -> Vec<u8> {
+    (0..=250).cycle().take(length).collect()
+}
+
+#[test]
+fn long_data_is_chained() {
+    let cryptogram = counting(256);
+    let command = Command::decipher_rsa(&cryptogram).unwrap();
+    let whole = [&[0x00], &cryptogram[..]].concat();
+    let chain = command.frame(&limits(true, false, None)).unwrap();
+    assert_eq!(
+        chain,
+        [
+            [&[0x10, 0x2A, 0x80, 0x86, 0xFF], &whole[..255]].concat(),
+            [&[0x00, 0x2A, 0x80, 0x86, 0x02], &whole[255..], &[0x00]].concat(),
+        ]
+    );
+
+    // A card's maximum counts the whole command, and only the last one asks for an answer.
+    let command = Command::internal_authenticate(&counting(10)).unwrap();
+    assert_eq!(
+        command.frame(&limits(true, false, Some(9))).unwrap(),
+        [
+            vec![0x10, 0x88, 0, 0, 4, 0, 1, 2, 3],
+            vec![0x10, 0x88, 0, 0, 4, 4, 5, 6, 7],
+            vec![0x00, 0x88, 0, 0, 2, 8, 9, 0x00],
+        ]
+    );
+    // Data that would fill the last command without its expected length keeps a byte for one more.
+    let command = Command::internal_authenticate(&counting(8)).unwrap();
+    assert_eq!(
+        command.frame(&limits(true, false, Some(9))).unwrap(),
+        [
+            vec![0x10, 0x88, 0, 0, 4, 0, 1, 2, 3],
+            vec![0x10, 0x88, 0, 0, 3, 4, 5, 6],
+            vec![0x00, 0x88, 0, 0, 1, 7, 0x00],
+        ]
+    );
+    // Without an expected length the last command is as long as the others.
+    let command = Command::put_data(DataObject::LoginData, &counting(8)).unwrap();
+    assert_eq!(
+        command.frame(&limits(true, false, Some(9))).unwrap(),
+        [
+            vec![0x10, 0xDA, 0x00, 0x5E, 4, 0, 1, 2, 3],
+            vec![0x00, 0xDA, 0x00, 0x5E, 4, 4, 5, 6, 7],
+        ]
+    );
+
+    assert_eq!(
+        command.frame(&limits(true, false, Some(5))),
+        Err(FrameError::TooLong)
+    );
+}
+
+#[test]
+fn extended_length_is_used_only_as_the_card_reports_it() {
+    let long = Command::put_data(DataObject::LoginData, &counting(600)).unwrap();
+    let extended = long.encode(Encoding::Extended).unwrap();
+    assert_eq!(
+        long.frame(&limits(true, true, Some(607))),
+        Ok(vec![extended])
+    );
+
+    let chain = long.frame(&limits(true, true, Some(400))).unwrap();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0][..7], [0x10, 0xDA, 0x00, 0x5E, 0x00, 0x01, 0x89]);
+    assert_eq!(chain[0].len(), 400);
+    assert_eq!(chain[1][..7], [0x00, 0xDA, 0x00, 0x5E, 0x00, 0x00, 0xCF]);
+    assert_eq!(chain[1].len(), 7 + 207);
+    assert_eq!(
+        long.frame(&limits(false, true, Some(606))),
+        Err(FrameError::TooLong)
+    );
+
+    // Neither the capability bit without the information, nor the information without the bit.
+    for card in [limits(true, true, None), limits(true, false, Some(2048))] {
+        let chain = long.frame(&card).unwrap();
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain[0][..5], [0x10, 0xDA, 0x00, 0x5E, 0xFF]);
+        assert_eq!(chain[2].len(), 5 + 90);
+    }
+    assert_eq!(
+        long.frame(&TransferLimits::default()),
+        Err(FrameError::TooLong)
+    );
+
+    let short = Command::sign(&[1]).unwrap();
+    for card in [TransferLimits::default(), limits(true, true, Some(2048))] {
+        assert_eq!(
+            short.frame(&card),
+            Ok(vec![short.encode(Encoding::Short).unwrap()])
+        );
+    }
+    let many = Command::get_challenge(NonZeroU16::new(0x0100).unwrap());
+    assert_eq!(
+        many.frame(&limits(true, true, Some(2048))),
+        Ok(vec![vec![0x00, 0x84, 0x00, 0x00, 0x00, 0x01, 0x00]])
+    );
+    assert_eq!(
+        many.frame(&limits(true, false, Some(2048))),
+        Err(FrameError::TooLong)
+    );
+}
+
+#[test]
+fn limits_come_from_the_card_data() {
+    // Historical bytes with card capabilities C0 (chaining, extended length), then 7F66 with 2048 and 1024.
+    let data = [
+        0x5F, 0x52, 0x08, 0x00, 0x73, 0x00, 0x00, 0xC0, 0x05, 0x90, 0x00, 0x7F, 0x66, 0x08, 0x02,
+        0x02, 0x08, 0x00, 0x02, 0x02, 0x04, 0x00,
+    ];
+    let related = ApplicationRelatedData::parse(&data).unwrap();
+    assert_eq!(
+        TransferLimits::from_card(&related),
+        Ok(limits(true, true, Some(2048)))
+    );
+    let nothing = ApplicationRelatedData::parse(&[]).unwrap();
+    assert_eq!(
+        TransferLimits::from_card(&nothing),
+        Ok(TransferLimits::default())
+    );
+}
+
+#[test]
+fn put_data_checks_the_lengths_the_specification_fixes() {
+    use DataObject as D;
+    let takes = |object, length| match Command::put_data(object, &vec![0x31; length]) {
+        Ok(_) => true,
+        Err(error) => {
+            assert_eq!(error, FrameError::ValueLength(object));
+            false
+        }
+    };
+    // Each object with the lengths it takes among 0 to 45.
+    let cases: [(D, &[usize]); 10] = [
+        (D::LanguagePreferences, &[0, 2, 4, 6, 8]),
+        (D::Sex, &[1]),
+        (D::PasswordStatus, &[1, 4]),
+        (D::FingerprintSignature, &[20]),
+        (D::CaFingerprint3, &[20]),
+        (D::GenerationTimeAuthentication, &[4]),
+        (D::SecureMessagingEncryptionKey, &[0, 16, 32]),
+        (D::SecureMessagingMacKey, &[0, 16, 32]),
+        (D::AesKey, &[0, 16, 32]),
+        (D::UserInteractionDecryption, &[2]),
+    ];
+    for (object, lengths) in cases {
+        let accepted: Vec<usize> = (0..=45).filter(|&length| takes(object, length)).collect();
+        assert_eq!(accepted, lengths, "{object:?}");
+    }
+    assert!(takes(D::Name, 0) && takes(D::Name, 39) && !takes(D::Name, 40));
+    assert!(takes(D::ResettingCode, 0) && takes(D::ResettingCode, 8));
+    assert!(!takes(D::ResettingCode, 1) && !takes(D::ResettingCode, 7));
+
+    let rsa = [0x01, 0x08, 0x00, 0x00, 0x20, 0x00];
+    let attributes = D::AlgorithmAttributesSignature;
+    assert!(Command::put_data(attributes, &rsa).is_ok());
+    assert_eq!(
+        Command::put_data(attributes, &rsa[..5]),
+        Err(FrameError::ValueLength(attributes))
+    );
+}
+
+#[test]
+fn rsa_key_parts_match_the_attributes() {
+    // A 32 bit modulus: primes of 2 bytes, a modulus of 4, an exponent of up to 3.
+    let import = |lengths: [usize; 7], import| {
+        let bytes = [1; 8];
+        let [e, p, q, pq, dp1, dq1, n] = lengths.map(|length| &bytes[..length]);
+        let key = PrivateKey::Rsa {
+            e,
+            p,
+            q,
+            crt: Some(Crt { pq, dp1, dq1 }),
+            modulus: Some(n),
+        };
+        let attributes = AlgorithmAttributes::Rsa {
+            modulus_bits: 32,
+            exponent_bits: 17,
+            import,
+        };
+        Command::import_key(KeyRef::Signature, &key, &attributes).map(|_| ())
+    };
+    let right = [3, 2, 2, 2, 2, 2, 4];
+    let full = RsaImportFormat::CrtWithModulus;
+    assert_eq!(import(right, full), Ok(()));
+    assert_eq!(import([1, 2, 2, 1, 1, 1, 4], full), Ok(()));
+    for (index, wrong, tag) in [
+        (0, 4, 0x91),
+        (1, 1, 0x92),
+        (1, 3, 0x92),
+        (2, 3, 0x93),
+        (3, 3, 0x94),
+        (4, 3, 0x95),
+        (5, 3, 0x96),
+        (6, 3, 0x97),
+        (6, 5, 0x97),
+    ] {
+        let mut lengths = right;
+        lengths[index] = wrong;
+        assert_eq!(import(lengths, full), Err(FrameError::PartLength(tag)));
+    }
+    for other in [
+        RsaImportFormat::Standard,
+        RsaImportFormat::StandardWithModulus,
+        RsaImportFormat::Crt,
+    ] {
+        assert_eq!(import(right, other), Err(FrameError::KeyForm));
+    }
+}
+
+#[test]
+fn elliptic_curve_key_parts_match_the_curve() {
+    let curves: [(&[u8], usize); 6] = [
+        (&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07], 32),
+        (&[0x2B, 0x81, 0x04, 0x00, 0x22], 48),
+        (&[0x2B, 0x81, 0x04, 0x00, 0x23], 66),
+        (&[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07], 32),
+        (&[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0B], 48),
+        (&[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0D], 64),
+    ];
+    let import = |oid, import_with_public_key, private: usize, public: Option<usize>| {
+        let bytes = [1; 140];
+        let attributes = AlgorithmAttributes::Ec {
+            usage: EcUse::Ecdsa,
+            oid,
+            import_with_public_key,
+        };
+        let key = PrivateKey::Ec {
+            private: &bytes[..private],
+            public: public.map(|length| &bytes[..length]),
+        };
+        Command::import_key(KeyRef::Signature, &key, &attributes).map(|_| ())
+    };
+    for (oid, size) in curves {
+        assert_eq!(import(oid, false, size, None), Ok(()), "{oid:02X?}");
+        for wrong in [size - 1, size + 1] {
+            assert_eq!(
+                import(oid, false, wrong, None),
+                Err(FrameError::PartLength(0x92))
+            );
+        }
+        for point in [size + 1, 2 * size, 2 * size + 1] {
+            assert_eq!(import(oid, true, size, Some(point)), Ok(()));
+        }
+        for point in [size, 2 * size + 2] {
+            assert_eq!(
+                import(oid, true, size, Some(point)),
+                Err(FrameError::PartLength(0x99))
+            );
+        }
+        assert_eq!(import(oid, true, size, None), Err(FrameError::KeyForm));
+        assert_eq!(
+            import(oid, false, size, Some(2 * size)),
+            Err(FrameError::KeyForm)
+        );
+    }
+    // A curve the annex does not list has no length to check.
+    assert_eq!(import(&[0x2B, 0x06], false, 5, None), Ok(()));
+
+    let rsa = AlgorithmAttributes::Rsa {
+        modulus_bits: 2048,
+        exponent_bits: 32,
+        import: RsaImportFormat::Standard,
+    };
+    let key = PrivateKey::Ec {
+        private: &[1; 32],
+        public: None,
+    };
+    assert_eq!(
+        Command::import_key(KeyRef::Signature, &key, &rsa),
+        Err(FrameError::KeyForm)
+    );
 }
