@@ -3,9 +3,9 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::DataObject;
+use crate::{DataObject, PasswordKind};
 
-/// A refusal to frame. None of these carry the bytes that were offered.
+/// A refusal to frame. None of these carry the bytes that were offered or their length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FrameError {
@@ -29,6 +29,29 @@ pub enum FrameError {
     BlockLength,
     /// The data does not fit its length field.
     TooLong,
+    /// The value for PUT DATA of this object is not the structure the specification gives it.
+    Content(DataObject, ParseError),
+    /// The value is longer than the card announces for this object.
+    ObjectTooLong {
+        /// The object.
+        object: DataObject,
+        /// The most bytes the card takes.
+        max: u16,
+    },
+    /// A password or resetting code is longer than the password status bytes announce.
+    PasswordTooLong {
+        /// Which one.
+        kind: PasswordKind,
+        /// The most bytes the card takes.
+        max: u8,
+    },
+    /// The card takes this password as a PIN block of 8 bytes, and it has another length.
+    PinBlockLength(PasswordKind),
+    /// The challenge asked for is longer than the card announces; 0 means it gives none.
+    ChallengeTooLong {
+        /// The most bytes the card gives.
+        max: u16,
+    },
     /// An answer is shorter than a status word.
     ShortResponse,
 }
@@ -46,6 +69,17 @@ impl fmt::Display for FrameError {
             Self::Empty => f.write_str("a required field is empty"),
             Self::BlockLength => f.write_str("not a whole number of AES blocks"),
             Self::TooLong => f.write_str("too long for the length field"),
+            Self::Content(object, error) => write!(f, "wrong content for {object:?}: {error}"),
+            Self::ObjectTooLong { object, max } => {
+                write!(f, "the card takes at most {max} bytes for {object:?}")
+            }
+            Self::PasswordTooLong { kind, max } => {
+                write!(f, "the card takes at most {max} bytes for the {kind}")
+            }
+            Self::PinBlockLength(kind) => write!(f, "the {kind} is not a PIN block of 8 bytes"),
+            Self::ChallengeTooLong { max } => {
+                write!(f, "the card gives at most {max} random bytes")
+            }
             Self::ShortResponse => f.write_str("an answer without a status word"),
         }
     }

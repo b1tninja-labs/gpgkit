@@ -6,9 +6,11 @@ use std::fmt;
 use std::num::NonZeroU16;
 
 use crate::key::{KeyRef, PrivateKey};
-use crate::tlv;
+use crate::tlv::{self, Objects};
 use crate::{
-    APPLICATION_AID, AlgorithmAttributes, DataObject, FrameError, Instruction, TransferLimits,
+    APPLICATION_AID, AlgorithmAttributes, DataObject, ExtendedCapabilities, FrameError,
+    Instruction, Kdf, ParseError, PasswordFormat, PasswordStatus, SecureMessagingAlgorithm,
+    TransferLimits,
 };
 
 /// The class byte: no secure messaging, last or only command of a chain.
@@ -68,6 +70,33 @@ pub enum ChangeablePassword {
     Admin,
 }
 
+/// What a maximum length of the password status bytes is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PasswordKind {
+    /// The user password.
+    User,
+    /// The resetting code.
+    ResettingCode,
+    /// The admin password.
+    Admin,
+}
+
+impl fmt::Display for PasswordKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::User => "user password",
+            Self::ResettingCode => "resetting code",
+            Self::Admin => "admin password",
+        })
+    }
+}
+
+/// The passwords in a data field, one after the other: what each is and its length.
+type Passwords = [Option<(PasswordKind, usize)>; 2];
+
+/// The length of a PIN block of format 2.
+const PIN_BLOCK: usize = 8;
+
 /// Which instance of a data object SELECT DATA picks. Only the cardholder certificate has more than one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Occurrence {
@@ -101,6 +130,7 @@ pub struct Command {
     p2: u8,
     data: Vec<u8>,
     expect: Expect,
+    passwords: Passwords,
 }
 
 impl fmt::Debug for Command {
@@ -121,7 +151,13 @@ impl Command {
             p2,
             data,
             expect,
+            passwords: [None; 2],
         }
+    }
+
+    fn with_passwords(mut self, passwords: Passwords) -> Self {
+        self.passwords = passwords;
+        self
     }
 
     /// A command addressed by a data object's tag, the high byte in `P1`.
@@ -203,8 +239,9 @@ impl Command {
 
     /// PUT DATA. An empty value deletes the content of an object of variable length.
     ///
-    /// The length is checked where the specification fixes it, the coding is not. The maximum lengths a card announces
-    /// for itself (certificate, login data and the other objects without a length of their own) are not checked.
+    /// The length is checked where the specification fixes it. The coding is checked for the key derivation function
+    /// object and the secure messaging key container, with or without their own tag and length, and for no other object.
+    /// The maximum lengths a card announces for itself are checked by [`Command::frame`].
     ///
     /// Writing algorithm attributes, the AES key or a secure messaging key replaces or removes a key: see
     /// [`Command::destroys_key`].
@@ -212,8 +249,9 @@ impl Command {
     /// # Errors
     ///
     /// [`FrameError::NotWritable`] for an object the specification does not list for PUT DATA with a value (the
-    /// extended header list is written by [`Command::import_key`]) and [`FrameError::ValueLength`] for a value of a
-    /// length the specification does not allow.
+    /// extended header list is written by [`Command::import_key`]), [`FrameError::ValueLength`] for a value of a
+    /// length the specification does not allow and [`FrameError::Content`] for a key derivation function object that
+    /// [`Kdf::parse`] refuses or a key container that is not one `D1` and one `D2` of 0, 16 or 32 bytes.
     pub fn put_data(object: DataObject, value: &[u8]) -> Result<Self, FrameError> {
         if !writable(object) {
             return Err(FrameError::NotWritable(object));
@@ -221,6 +259,7 @@ impl Command {
         if !allowed_length(object, value) {
             return Err(FrameError::ValueLength(object));
         }
+        check_content(object, value)?;
         Ok(Self::tagged(
             Instruction::PutData,
             object,
@@ -263,13 +302,18 @@ impl Command {
     ///
     /// [`FrameError::Empty`] for no bytes, which would ask for the status instead.
     pub fn verify(password: Password, value: &[u8]) -> Result<Self, FrameError> {
+        let kind = match password {
+            Password::UserSigning | Password::User => PasswordKind::User,
+            Password::Admin => PasswordKind::Admin,
+        };
         Ok(Self::new(
             Instruction::Verify,
             0x00,
             password.reference(),
             joined(&[value])?,
             Expect::Nothing,
-        ))
+        )
+        .with_passwords([Some((kind, value.len())), None]))
     }
 
     /// VERIFY without data: asks whether a password is verified and, if not, how many tries are left.
@@ -306,9 +350,9 @@ impl Command {
         old: &[u8],
         new: &[u8],
     ) -> Result<Self, FrameError> {
-        let reference = match password {
-            ChangeablePassword::User => 0x81,
-            ChangeablePassword::Admin => 0x83,
+        let (reference, kind) = match password {
+            ChangeablePassword::User => (0x81, PasswordKind::User),
+            ChangeablePassword::Admin => (0x83, PasswordKind::Admin),
         };
         Ok(Self::new(
             Instruction::ChangeReferenceData,
@@ -316,7 +360,8 @@ impl Command {
             reference,
             joined(&[old, new])?,
             Expect::Nothing,
-        ))
+        )
+        .with_passwords([Some((kind, old.len())), Some((kind, new.len()))]))
     }
 
     /// RESET RETRY COUNTER with the resetting code: sets a new user password. A wrong code uses up a try.
@@ -331,7 +376,11 @@ impl Command {
             0x81,
             joined(&[code, new])?,
             Expect::Nothing,
-        ))
+        )
+        .with_passwords([
+            Some((PasswordKind::ResettingCode, code.len())),
+            Some((PasswordKind::User, new.len())),
+        ]))
     }
 
     /// RESET RETRY COUNTER after the admin password was verified: sets a new user password.
@@ -346,7 +395,8 @@ impl Command {
             0x81,
             joined(&[new])?,
             Expect::Nothing,
-        ))
+        )
+        .with_passwords([Some((PasswordKind::User, new.len())), None]))
     }
 
     /// GENERATE ASYMMETRIC KEY PAIR: makes a new key in the card, replacing the one in its place.
@@ -551,7 +601,8 @@ impl Command {
 
     /// The command as bytes: class, instruction, both parameters, then the length fields and data there are.
     ///
-    /// This is always one command; [`Command::frame`] splits long data for a card that takes a chain.
+    /// This is always one command; [`Command::frame`] splits long data for a card that takes a chain and checks the
+    /// lengths a card announces, which this does not.
     ///
     /// # Errors
     ///
@@ -569,10 +620,22 @@ impl Command {
     ///
     /// The bytes are as secret as the data, and their `Debug` output shows them.
     ///
+    /// The maximum lengths that are in the limits are checked first: of an object written with PUT DATA, of each
+    /// password and resetting code and of a challenge. So are the two secure messaging keys, whose length the announced
+    /// algorithm fixes.
+    ///
     /// # Errors
     ///
+    /// [`FrameError::ObjectTooLong`], [`FrameError::PasswordTooLong`], [`FrameError::PinBlockLength`],
+    /// [`FrameError::ChallengeTooLong`] or [`FrameError::ValueLength`] for what the card's announcements rule out, and
     /// [`FrameError::TooLong`] if the card takes neither form of the command.
     pub fn frame(&self, limits: &TransferLimits) -> Result<Vec<Vec<u8>>, FrameError> {
+        if let Some(capabilities) = limits.capabilities {
+            self.check_capabilities(&capabilities)?;
+        }
+        if let Some(status) = limits.password_status {
+            self.check_passwords(&status)?;
+        }
         let most = limits.max_command.map_or(usize::MAX, usize::from);
         let single = |encoding| {
             self.encode(encoding)
@@ -617,6 +680,105 @@ impl Command {
         }
         chain.push(self.write(CLASS, rest, self.expect, encoding)?);
         Ok(chain)
+    }
+
+    /// The object PUT DATA writes.
+    fn written_object(&self) -> Option<DataObject> {
+        if self.instruction != Instruction::PutData {
+            return None;
+        }
+        DataObject::from_tag(u16::from_be_bytes([self.p1, self.p2]))
+    }
+
+    /// The lengths the extended capabilities announce (section 4.4.3.7).
+    fn check_capabilities(&self, capabilities: &ExtendedCapabilities) -> Result<(), FrameError> {
+        use DataObject as D;
+        if self.instruction == Instruction::GetChallenge {
+            let max = capabilities.max_challenge;
+            if matches!(self.expect, Expect::Exactly(length) if length.get() > max) {
+                return Err(FrameError::ChallengeTooLong { max });
+            }
+        }
+        let Some(object) = self.written_object() else {
+            return Ok(());
+        };
+        let max = match object {
+            D::CardholderCertificate => capabilities.max_certificate,
+            D::PrivateUse1
+            | D::PrivateUse2
+            | D::PrivateUse3
+            | D::PrivateUse4
+            | D::LoginData
+            | D::Url
+            | D::AlgorithmAttributesSignature
+            | D::AlgorithmAttributesDecryption
+            | D::AlgorithmAttributesAuthentication
+            | D::Kdf => capabilities.max_special_object,
+            D::SecureMessagingEncryptionKey | D::SecureMessagingMacKey | D::SecureMessagingKeys => {
+                return self.check_messaging_keys(object, capabilities);
+            }
+            _ => return Ok(()),
+        };
+        if self.data.len() > usize::from(max) {
+            return Err(FrameError::ObjectTooLong { object, max });
+        }
+        Ok(())
+    }
+
+    /// A secure messaging key, if there is one in the value, has the length of the announced algorithm (section 4.4.2).
+    fn check_messaging_keys(
+        &self,
+        object: DataObject,
+        capabilities: &ExtendedCapabilities,
+    ) -> Result<(), FrameError> {
+        let length = match capabilities.secure_messaging_algorithm {
+            SecureMessagingAlgorithm::Aes128 => 16,
+            SecureMessagingAlgorithm::Aes256 => 32,
+            _ => return Ok(()),
+        };
+        let fits = |key: &[u8]| key.is_empty() || key.len() == length;
+        let all_fit = if object != DataObject::SecureMessagingKeys {
+            fits(&self.data)
+        } else if self.data.is_empty() {
+            true
+        } else {
+            messaging_keys(&self.data)
+                .map_err(|error| FrameError::Content(object, error))?
+                .into_iter()
+                .all(fits)
+        };
+        if !all_fit {
+            return Err(FrameError::ValueLength(object));
+        }
+        Ok(())
+    }
+
+    /// The maximum lengths and the format of the password status bytes (sections 4.3 and 7.2.2 to 7.2.4). The resetting
+    /// code has the format of the user password.
+    fn check_passwords(&self, status: &PasswordStatus) -> Result<(), FrameError> {
+        // PUT DATA of the resetting code; no bytes remove it.
+        let written = (self.written_object() == Some(DataObject::ResettingCode)
+            && !self.data.is_empty())
+        .then_some((PasswordKind::ResettingCode, self.data.len()));
+        for (kind, length) in self.passwords.into_iter().chain([written]).flatten() {
+            let (format, max) = match kind {
+                PasswordKind::User => (status.user_format, status.user_max_length),
+                PasswordKind::ResettingCode => {
+                    (status.user_format, status.resetting_code_max_length)
+                }
+                PasswordKind::Admin => (status.admin_format, status.admin_max_length),
+            };
+            match format {
+                PasswordFormat::PinBlock2 if length != PIN_BLOCK => {
+                    return Err(FrameError::PinBlockLength(kind));
+                }
+                PasswordFormat::Utf8OrDerived if length > usize::from(max) => {
+                    return Err(FrameError::PasswordTooLong { kind, max });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn write(
@@ -769,6 +931,38 @@ fn allowed_length(object: DataObject, value: &[u8]) -> bool {
         | D::AlgorithmAttributesAuthentication => value.first() != Some(&0x01) || length == 6,
         _ => true,
     }
+}
+
+/// The structure of the two constructed objects that PUT DATA takes and the specification describes. No bytes delete
+/// the content.
+fn check_content(object: DataObject, value: &[u8]) -> Result<(), FrameError> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let checked = match object {
+        DataObject::Kdf => Kdf::parse(value).map(drop),
+        DataObject::SecureMessagingKeys => messaging_keys(value).map(drop),
+        _ => Ok(()),
+    };
+    checked.map_err(|error| FrameError::Content(object, error))
+}
+
+/// The two keys in the container `F4`: one `D1` and one `D2`, each of 0, 16 or 32 bytes, and nothing else.
+fn messaging_keys(value: &[u8]) -> Result<[&[u8]; 2], ParseError> {
+    const CONTAINER: u16 = 0x00F4;
+    let objects = Objects::parse(tlv::unwrap(CONTAINER, value)?)?;
+    let key = |tag| {
+        let key = objects.get(tag)?.ok_or(ParseError::Missing(tag))?;
+        if !matches!(key.len(), 0 | 16 | 32) {
+            return Err(ParseError::Length(tag));
+        }
+        Ok(key)
+    };
+    let keys = [key(0x00D1)?, key(0x00D2)?];
+    if objects.iter().count() != keys.len() {
+        return Err(ParseError::Value(CONTAINER));
+    }
+    Ok(keys)
 }
 
 /// Whether writing the object with this tag replaces or removes a key.

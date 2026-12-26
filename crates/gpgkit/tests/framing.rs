@@ -5,8 +5,10 @@ use std::num::NonZeroU16;
 
 use gpgkit::{
     AlgorithmAttributes, ApplicationRelatedData, AssignableOperation, CardCapabilities,
-    ChangeablePassword, Command, Crt, DataObject, EcUse, Encoding, ExtendedLength, FrameError,
-    KeyRef, Occurrence, Password, PrivateKey, Response, RsaImportFormat, Status, TransferLimits,
+    ChangeablePassword, Command, Crt, DataObject, EcUse, Encoding, ExtendedCapabilities,
+    ExtendedLength, FrameError, KeyRef, Occurrence, ParseError, Password, PasswordFormat,
+    PasswordKind, PasswordStatus, PrivateKey, Response, RsaImportFormat, SecureMessagingAlgorithm,
+    Status, TransferLimits,
 };
 
 /// Attributes of an algorithm the specification does not describe: no part of a key is checked against them.
@@ -36,7 +38,11 @@ fn value_for(object: DataObject) -> Vec<u8> {
         D::ResettingCode => 8,
         _ => 1,
     };
-    vec![0x31; length]
+    match object {
+        D::Kdf => vec![0x81, 0x01, 0x00],
+        D::SecureMessagingKeys => vec![0xD1, 0x00, 0xD2, 0x00],
+        _ => vec![0x31; length],
+    }
 }
 
 fn short(command: &Command) -> Vec<u8> {
@@ -777,4 +783,254 @@ fn elliptic_curve_key_parts_match_the_curve() {
         Command::import_key(KeyRef::Signature, &key, &rsa),
         Err(FrameError::KeyForm)
     );
+}
+
+/// A card that announces these maxima: challenge, certificate and special object.
+fn capabilities(maxima: [u16; 3], algorithm: SecureMessagingAlgorithm) -> TransferLimits {
+    let [max_challenge, max_certificate, max_special_object] = maxima;
+    limits(true, true, Some(2048)).with_capabilities(ExtendedCapabilities {
+        flags: 0xFF,
+        secure_messaging_algorithm: algorithm,
+        max_challenge,
+        max_certificate,
+        max_special_object,
+        pin_block_2: false,
+        manage_security_environment: false,
+    })
+}
+
+/// A card with these maxima for the user password, the resetting code and the admin password.
+fn password_limits(format: PasswordFormat, maxima: [u8; 3]) -> TransferLimits {
+    let [user_max_length, resetting_code_max_length, admin_max_length] = maxima;
+    limits(true, true, Some(2048)).with_password_status(PasswordStatus {
+        signing_password_stays_verified: false,
+        user_format: format,
+        user_max_length,
+        resetting_code_max_length,
+        admin_format: PasswordFormat::Utf8OrDerived,
+        admin_max_length,
+        user_tries: 3,
+        resetting_code_tries: 3,
+        admin_tries: 3,
+    })
+}
+
+#[test]
+fn frame_checks_the_object_lengths_the_card_announces() {
+    use DataObject as D;
+    let card = capabilities([0, 40, 20], SecureMessagingAlgorithm::NoneOrProprietary);
+    let framed = |object, value: &[u8]| {
+        Command::put_data(object, value)
+            .unwrap()
+            .frame(&card)
+            .map(drop)
+    };
+    for (object, max) in [
+        (D::CardholderCertificate, 40),
+        (D::PrivateUse1, 20),
+        (D::PrivateUse2, 20),
+        (D::PrivateUse3, 20),
+        (D::PrivateUse4, 20),
+        (D::LoginData, 20),
+        (D::Url, 20),
+    ] {
+        assert_eq!(framed(object, &vec![0; usize::from(max)]), Ok(()));
+        assert_eq!(
+            framed(object, &vec![0; usize::from(max) + 1]),
+            Err(FrameError::ObjectTooLong { object, max })
+        );
+    }
+    // The key derivation object and the algorithm attributes are special objects too.
+    let small = capabilities([0, 40, 2], SecureMessagingAlgorithm::NoneOrProprietary);
+    for (object, value) in [
+        (D::Kdf, &[0x81, 0x01, 0x00][..]),
+        (D::AlgorithmAttributesSignature, &[0x13, 0x2B, 0x06]),
+        (D::AlgorithmAttributesDecryption, &[0x12, 0x2B, 0x06]),
+        (D::AlgorithmAttributesAuthentication, &[0x13, 0x2B, 0x06]),
+    ] {
+        assert_eq!(
+            Command::put_data(object, value).unwrap().frame(&small),
+            Err(FrameError::ObjectTooLong { object, max: 2 })
+        );
+    }
+    // An object with a length of its own is not one of them, and limits without capabilities check nothing.
+    assert_eq!(framed(D::Name, &[b'A'; 39]), Ok(()));
+    let long = Command::put_data(D::LoginData, &[0; 21]).unwrap();
+    assert!(long.frame(&limits(true, true, Some(2048))).is_ok());
+    assert!(long.encode(Encoding::Short).is_ok());
+}
+
+#[test]
+fn frame_checks_the_challenge_length_the_card_announces() {
+    let challenge = |length| Command::get_challenge(NonZeroU16::new(length).unwrap());
+    let card = capabilities([16, 0, 0], SecureMessagingAlgorithm::NoneOrProprietary);
+    assert!(challenge(16).frame(&card).is_ok());
+    assert_eq!(
+        challenge(17).frame(&card),
+        Err(FrameError::ChallengeTooLong { max: 16 })
+    );
+    let none = capabilities([0, 0, 0], SecureMessagingAlgorithm::NoneOrProprietary);
+    assert_eq!(
+        challenge(1).frame(&none),
+        Err(FrameError::ChallengeTooLong { max: 0 })
+    );
+    // GET RESPONSE names a length too, which the challenge maximum does not bound.
+    assert!(Command::get_response(17).frame(&card).is_ok());
+}
+
+#[test]
+fn frame_holds_secure_messaging_keys_to_the_announced_algorithm() {
+    use DataObject as D;
+    let container = |first: usize, second: usize| {
+        let mut out = vec![0xD1, u8::try_from(first).unwrap()];
+        out.extend(vec![0x11; first]);
+        out.extend([0xD2, u8::try_from(second).unwrap()]);
+        out.extend(vec![0x22; second]);
+        out
+    };
+    for (algorithm, right, wrong) in [
+        (SecureMessagingAlgorithm::Aes128, 16, 32),
+        (SecureMessagingAlgorithm::Aes256, 32, 16),
+    ] {
+        let card = capabilities([0, 0, 0], algorithm);
+        let framed = |object, value: &[u8]| {
+            Command::put_data(object, value)
+                .unwrap()
+                .frame(&card)
+                .map(drop)
+        };
+        for object in [D::SecureMessagingEncryptionKey, D::SecureMessagingMacKey] {
+            assert_eq!(framed(object, &vec![0x11; right]), Ok(()));
+            assert_eq!(framed(object, &[]), Ok(()));
+            assert_eq!(
+                framed(object, &vec![0x11; wrong]),
+                Err(FrameError::ValueLength(object))
+            );
+        }
+        let keys = D::SecureMessagingKeys;
+        assert_eq!(framed(keys, &container(right, right)), Ok(()));
+        assert_eq!(framed(keys, &container(0, 0)), Ok(()));
+        assert_eq!(framed(keys, &[]), Ok(()));
+        for value in [container(wrong, right), container(right, wrong)] {
+            assert_eq!(framed(keys, &value), Err(FrameError::ValueLength(keys)));
+        }
+    }
+    let card = capabilities([0, 0, 0], SecureMessagingAlgorithm::Scp11b);
+    let key = Command::put_data(D::SecureMessagingMacKey, &[0x11; 32]).unwrap();
+    assert!(key.frame(&card).is_ok());
+}
+
+#[test]
+fn frame_checks_the_password_lengths_the_card_announces() {
+    let card = password_limits(PasswordFormat::Utf8OrDerived, [10, 12, 14]);
+    let too_long = |kind, max| Err(FrameError::PasswordTooLong { kind, max });
+    let framed = |command: Result<Command, FrameError>| command.unwrap().frame(&card).map(drop);
+    let text = |length| vec![b'x'; length];
+    let user = || too_long(PasswordKind::User, 10);
+    let code = || too_long(PasswordKind::ResettingCode, 12);
+    let admin = || too_long(PasswordKind::Admin, 14);
+
+    for password in [Password::UserSigning, Password::User] {
+        assert_eq!(framed(Command::verify(password, &text(10))), Ok(()));
+        assert_eq!(framed(Command::verify(password, &text(11))), user());
+    }
+    assert_eq!(framed(Command::verify(Password::Admin, &text(14))), Ok(()));
+    assert_eq!(framed(Command::verify(Password::Admin, &text(15))), admin());
+
+    let change = |which, old, new| framed(Command::change_password(which, &text(old), &text(new)));
+    assert_eq!(change(ChangeablePassword::User, 10, 10), Ok(()));
+    assert_eq!(change(ChangeablePassword::User, 11, 6), user());
+    assert_eq!(change(ChangeablePassword::User, 6, 11), user());
+    assert_eq!(change(ChangeablePassword::Admin, 14, 14), Ok(()));
+    assert_eq!(change(ChangeablePassword::Admin, 15, 8), admin());
+    assert_eq!(change(ChangeablePassword::Admin, 8, 15), admin());
+
+    let reset = |old, new| {
+        framed(Command::reset_retry_counter_with_code(
+            &text(old),
+            &text(new),
+        ))
+    };
+    assert_eq!(reset(12, 10), Ok(()));
+    assert_eq!(reset(13, 6), code());
+    assert_eq!(reset(8, 11), user());
+    let as_admin = |new| framed(Command::reset_retry_counter_as_admin(&text(new)));
+    assert_eq!(as_admin(10), Ok(()));
+    assert_eq!(as_admin(11), user());
+
+    let put = |length| framed(Command::put_data(DataObject::ResettingCode, &text(length)));
+    assert_eq!(put(0), Ok(()));
+    assert_eq!(put(12), Ok(()));
+    assert_eq!(put(13), code());
+
+    let status = Command::password_status(Password::User);
+    assert!(status.frame(&card).is_ok());
+}
+
+#[test]
+fn a_pin_block_has_eight_bytes() {
+    let card = password_limits(PasswordFormat::PinBlock2, [6, 8, 14]);
+    let framed = |command: Result<Command, FrameError>| command.unwrap().frame(&card).map(drop);
+    let block = [0x26; 8];
+    assert_eq!(framed(Command::verify(Password::User, &block)), Ok(()));
+    for wrong in [&[0x26; 7][..], &[0x26; 9]] {
+        assert_eq!(
+            framed(Command::verify(Password::User, wrong)),
+            Err(FrameError::PinBlockLength(PasswordKind::User))
+        );
+    }
+    // The resetting code has the user password's format; the admin password has its own.
+    assert_eq!(
+        framed(Command::put_data(DataObject::ResettingCode, &[0x26; 9])),
+        Err(FrameError::PinBlockLength(PasswordKind::ResettingCode))
+    );
+    assert_eq!(
+        framed(Command::verify(Password::Admin, &[b'x'; 14])),
+        Ok(())
+    );
+}
+
+#[test]
+fn put_data_checks_the_key_derivation_object_and_the_key_container() {
+    use DataObject as D;
+    let refused = |object, value: &[u8]| Command::put_data(object, value).map(drop);
+    let content = |object, error| Err(FrameError::Content(object, error));
+    for value in [
+        &[][..],
+        &[0x81, 0x01, 0x00],
+        &[0xF9, 0x03, 0x81, 0x01, 0x00],
+    ] {
+        assert_eq!(refused(D::Kdf, value), Ok(()));
+    }
+    assert_eq!(
+        refused(D::Kdf, &[0x81, 0x01, 0x02]),
+        content(D::Kdf, ParseError::Value(0x81))
+    );
+    assert_eq!(
+        refused(D::Kdf, &[0x81, 0x01, 0x03]),
+        content(D::Kdf, ParseError::Missing(0x82))
+    );
+
+    let keys = D::SecureMessagingKeys;
+    let both = [&[0xD1, 0x10][..], &[1; 16], &[0xD2, 0x00]].concat();
+    assert_eq!(refused(keys, &both), Ok(()));
+    assert_eq!(refused(keys, &[&[0xF4, 0x14][..], &both].concat()), Ok(()));
+    assert_eq!(refused(keys, &[]), Ok(()));
+    for (value, error) in [
+        (&[0xD2, 0x00][..], ParseError::Missing(0x00D1)),
+        (&[0xD1, 0x00], ParseError::Missing(0x00D2)),
+        (&[0xD1, 0x01, 9, 0xD2, 0x00], ParseError::Length(0x00D1)),
+        (&[0xD1, 0x00, 0xD2, 0x01, 9], ParseError::Length(0x00D2)),
+        (
+            &[0xD1, 0x00, 0xD2, 0x00, 0xD2, 0x00],
+            ParseError::Duplicate(0x00D2),
+        ),
+        (
+            &[0xD1, 0x00, 0xD2, 0x00, 0xD5, 0x00],
+            ParseError::Value(0x00F4),
+        ),
+        (&[0xD1, 0x10, 0xD2], ParseError::Truncated),
+    ] {
+        assert_eq!(refused(keys, value), content(keys, error), "{value:02X?}");
+    }
 }

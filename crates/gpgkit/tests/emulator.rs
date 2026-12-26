@@ -10,7 +10,7 @@ use gpgkit::{
     EmulatedCard, Encoding, ExtendedLength, FrameError, GeneralFeatures, HistoricalBytes, Kdf,
     KdfAlgorithm, KeyInformation, KeyRef, KeyStatus, LifeCycle, NeedsCryptography, Occurrence,
     Password, PasswordStatus, PrivateKey, PublicKey, Response, RsaImportFormat, SecuritySupport,
-    Status, TouchPolicy, UserInteraction,
+    Status, TouchPolicy, TransferLimits, UserInteraction,
 };
 
 const OK: Status = Status::Success;
@@ -757,4 +757,34 @@ fn a_blocked_admin_password_leaves_termination_open() {
     assert_eq!(status(&mut card, &Command::terminate()), OK);
     assert_eq!(status(&mut card, &Command::activate()), OK);
     assert_eq!(verify(&mut card, Password::Admin, b"12345678"), OK);
+}
+
+#[test]
+fn the_client_and_the_card_agree_on_the_announced_lengths() {
+    let mut card = admin();
+    let data = get(&mut card, DataObject::ApplicationRelatedData);
+    let related = ApplicationRelatedData::parse(&data).unwrap();
+    let limits = TransferLimits::from_card(&related).unwrap();
+    for (object, max) in [
+        (DataObject::Url, 255),
+        (DataObject::LoginData, 255),
+        (DataObject::CardholderCertificate, 2000),
+        (DataObject::ResettingCode, 127),
+    ] {
+        for length in [max, max + 1] {
+            let command = Command::put_data(object, &vec![b'x'; length]).unwrap();
+            // The card takes the command as one, with extended length fields if it must.
+            let bytes = command
+                .encode(Encoding::Short)
+                .unwrap_or_else(|_| command.encode(Encoding::Extended).unwrap());
+            let (_, status) = raw(&mut card, &bytes);
+            assert_eq!(command.frame(&limits).is_ok(), length == max, "{object:?}");
+            assert_eq!(status == OK, length == max, "{object:?}");
+        }
+    }
+    let challenge = Command::get_challenge(NonZeroU16::MIN);
+    assert_eq!(
+        challenge.frame(&limits),
+        Err(FrameError::ChallengeTooLong { max: 0 })
+    );
 }

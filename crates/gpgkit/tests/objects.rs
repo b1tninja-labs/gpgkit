@@ -440,6 +440,66 @@ fn the_key_derivation_object_is_read_and_not_shown() {
 }
 
 #[test]
+fn the_key_derivation_object_is_validated() {
+    // Hash SHA-256 with everything the function needs, then one field changed at a time.
+    let fields: [(u16, Vec<u8>); 8] = [
+        (0x81, vec![0x03]),
+        (0x82, vec![0x08]),
+        (0x83, vec![0x00, 0x01, 0x86, 0xA0]),
+        (0x84, vec![0x31; 8]),
+        (0x85, vec![0x32; 8]),
+        (0x86, vec![0x33; 8]),
+        (0x87, vec![0x5A; 32]),
+        (0x88, vec![0x5B; 32]),
+    ];
+    let build = |changed: u16, value: Option<&[u8]>| {
+        fields
+            .iter()
+            .filter_map(|(tag, right)| {
+                if *tag == changed {
+                    value.map(|value| object(*tag, value))
+                } else {
+                    Some(object(*tag, right))
+                }
+            })
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let error = |changed, value: Option<&[u8]>| Kdf::parse(&build(changed, value)).err();
+    assert_eq!(error(0, None), None);
+    for optional in [0x85, 0x87, 0x88] {
+        assert_eq!(error(optional, None), None);
+    }
+    for required in [0x81, 0x82, 0x83, 0x84, 0x86] {
+        assert_eq!(error(required, None), Some(ParseError::Missing(required)));
+    }
+    assert_eq!(error(0x81, Some(&[0x01])), Some(ParseError::Value(0x81)));
+    assert_eq!(error(0x82, Some(&[0x09])), Some(ParseError::Value(0x82)));
+    assert_eq!(error(0x83, Some(&[1])), Some(ParseError::Length(0x83)));
+    for (tag, length) in [(0x84, 8), (0x85, 8), (0x86, 8), (0x87, 32), (0x88, 32)] {
+        for wrong in [length - 1, length + 1] {
+            assert_eq!(
+                error(tag, Some(&vec![0; wrong])),
+                Some(ParseError::Length(tag))
+            );
+        }
+    }
+    // The hash fixes the length of the initial values.
+    assert_eq!(error(0x82, Some(&[0x0A])), Some(ParseError::Length(0x87)));
+    let twice = [build(0, None), object(0x84, &[0; 8])].concat();
+    assert_eq!(Kdf::parse(&twice), Err(ParseError::Duplicate(0x84)));
+    // Without derivation, what else is there has no length to keep.
+    let plain = [
+        object(0x81, &[0x00]),
+        object(0x84, b"salt"),
+        object(0x87, b"123456"),
+    ]
+    .concat();
+    let kdf = Kdf::parse(&plain).unwrap();
+    assert_eq!(kdf.initial_user_hash, Some(&b"123456"[..]));
+}
+
+#[test]
 fn public_keys_and_cryptograms_are_read() {
     let parts = [object(0x81, &[0xC3; 256]), object(0x82, &[1, 0, 1])].concat();
     let answer = object(0x7F49, &parts);
@@ -590,7 +650,10 @@ fn each_remaining_bit_and_value_has_its_own_meaning() {
     let fields = [
         object(0x81, &[0x03]),
         object(0x82, &[0x08]),
+        object(0x83, &[0x00, 0x00, 0x00, 0x01]),
+        object(0x84, b"usersalt"),
         object(0x85, b"codesalt"),
+        object(0x86, b"adminsal"),
         object(0x88, &[0x5B; 32]),
     ]
     .concat();

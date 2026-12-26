@@ -6,6 +6,7 @@
 | GnuPG manuals: `gnupg:agent-protocol`, `gnupg:scdaemon-protocol`, `gnupg:assuan` | served by `primarysource`; not read (ROADMAP G1) |
 | `Rec. ITU-T X.690` (02/2021), BER | served by `primarysource`; §8.1.2.4, §8.1.2.4.1 and §8.1.2.4.2 read 2026-12-24 for two-byte tags |
 | `RFC 9580`, OpenPGP | confirmed current through `primarysource` `rfc_search` 2026-12-23; not read |
+| `RFC 4880`, OpenPGP, obsoleted by `RFC 9580` | the one the card specification names; §3.7.1.2 and §3.7.1.3 read 2026-12-25 through `primarysource` `rfc get` for the 8-octet salt |
 
 Read from the card specification: §4.2.1 (application identifier), §4.4.1 and §4.4.2 (data object tables), parts of
 §4.4.3, §7.1 (commands), the command blocks of §7.2, §7.4 (class bytes) and §7.9 (status bytes).
@@ -74,17 +75,48 @@ Inferred, not settled by the text:
 - A final `FF` of elliptic curve attributes is the import format, never part of the curve identifier. A final `00` is
   left in the identifier: the text names no byte for the standard format.
 - A length the text gives as a maximum or a range is enforced for the historical bytes (15), the name (39) and the
-  languages (pairs, at most 8 bytes; none is accepted, since PUT DATA can empty an object of variable length). The salts
-  and hashes of the KDF object have no fixed length in the text and are not checked.
+  languages (pairs, at most 8 bytes; none is accepted, since PUT DATA can empty an object of variable length).
 - `DE` is refused when a key reference repeats.
-- Undefined values are refused for the RSA import format, the first password status byte and the last two bytes of
-  `C0`; elsewhere they are kept in an `Other` case.
+- Undefined values are refused for the RSA import format, the first password status byte, the last two bytes of `C0`
+  and the algorithm and hash of the KDF object (§4.3.2 calls an invalid object the standard format, so it must not read
+  as a derivation); elsewhere they are kept in an `Other` case.
 - A key derivation object without the algorithm byte is refused unless it is empty; the caller decides whether to fall
   back to the standard password format, as §4.3.2 describes for an invalid object.
 - A public key template with both an RSA part and a point, or with neither, is refused.
 
 Left out of the typed values on purpose: the tags and the instruction the specification reserves for Yubico's
 attestation: Yubico's additions belong to `ybkit` (`PLAN.md`).
+
+Read for the announced maxima and the KDF object, 2026-12-25, through `primarysource` `gnupg read`: §4.1.3.1, §4.3.1 to
+§4.3.4, §4.4.1, §4.4.2, §4.4.3.1, §4.4.3.2, §4.4.3.6 to §4.4.3.12, §4.4.4, §7.2.2 to §7.2.4, §7.2.8, §7.2.11,
+§7.2.13, §7.2.15, §7.7.
+
+What `Command::frame` checks, and where it comes from:
+
+- `C0` (§4.4.3.7): the challenge, the cardholder certificate and the objects without a length of their own, of which
+  the text names private use, login data, URL, algorithm attributes and KDF, followed by "etc.". Only the named ones
+  are checked; `FB` is not.
+- The password status bytes (§4.4.2, §7.2.2 to §7.2.4): VERIFY, both passwords of CHANGE REFERENCE DATA, the code and
+  the new password of RESET RETRY COUNTER, and PUT DATA of `D3`. A PIN block of format 2 is 8 bytes (§7.2.2), and its
+  announced length, which counts digits, is not checked.
+- The resetting code has no format bit of its own: it takes that of the user password (§4.3.3, "valid for all
+  passwords and the resetting code").
+- The secure messaging keys `D1` and `D2`, alone or in `F4`, have 16 or 32 bytes by the announced AES algorithm
+  (§4.4.2, "shall match"). `D5` is not tied to it.
+- `max_response` of `7F66` bounds no command: the card answers `61xx` for what is longer (§4.1.3.1).
+- Minimum lengths of passwords are not announced and are checked only for `D3` (8).
+
+The KDF object and `F4`:
+
+- With algorithm `03` the hash, count, user salt and admin salt are required: a password cannot be derived without
+  them. The salt of the resetting code and the initial hashes are optional. The text does not say which objects may be
+  left out, except that with `00` all of them may.
+- Salts have 8 bytes (`RFC 4880` §3.7.1.3, the function §4.3.2 names). An initial hash is as long as the hash: 32 bytes
+  in the example of §4.3.2, 64 for SHA512 (same section). With `00` neither is checked. The count is not checked.
+- Objects the text does not name are ignored in `F9`. `F4` holds one `D1` and one `D2` and nothing else: "both keys"
+  is read as requiring both.
+- PUT DATA of `F9` and `F4` takes the value with or without the object's own tag and length, and sends it as given;
+  §7.2.8 says only that simple objects go without. An empty value is not checked.
 
 Read for the emulated card (rung 3), 2026-12-25: chapter 2, §4.1.2, §4.1.3, §4.2, §4.3, §4.4.3, §4.4.4, chapter 5,
 chapter 6, §7.1, §7.2.1 to §7.2.18, §7.4, §7.7 to §7.9 through `primarysource`; the tables of §4.4.1 and §4.4.2 and the
