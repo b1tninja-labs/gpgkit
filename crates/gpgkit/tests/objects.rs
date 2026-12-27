@@ -735,3 +735,21 @@ fn debug_output_does_not_show_what_identifies_a_card() {
     let empty = ApplicationRelatedData::parse(&[]).unwrap();
     assert_ne!(format!("{first:?}"), format!("{empty:?}"));
 }
+
+#[test]
+fn debug_output_does_not_show_a_public_key() {
+    // Made up: each pair differs only in the bytes of the key, at the same lengths.
+    let (exponent, low, high) = ([1, 0, 1], [0x5A; 16], [0xC3; 16]);
+    let rsa = [&low, &high].map(|modulus| PublicKey::Rsa {
+        modulus,
+        exponent: &exponent,
+    });
+    assert_eq!(debugged(&rsa[0]), debugged(&rsa[1]));
+    assert_eq!(format!("{:?}", rsa[0]), "Rsa { .. }");
+
+    let (first, second) = ([0x5A; 32], [0xC3; 32]);
+    let first = PublicKey::Ec { point: &first };
+    let second = PublicKey::Ec { point: &second };
+    assert_eq!(debugged(&first), debugged(&second));
+    assert_eq!(format!("{first:?}"), "Ec { .. }");
+}

@@ -1,5 +1,7 @@
 //! The public key that GENERATE ASYMMETRIC KEY PAIR answers with (specification section 7.2.14).
 
+use core::fmt;
+
 use crate::ParseError;
 use crate::tlv::{self, Objects};
 
@@ -9,7 +11,10 @@ const TEMPLATE: u16 = 0x7F49;
 /// A public key as a card gives it, after generating a key pair or when asked for the key it has.
 ///
 /// The lengths are not checked against the algorithm attributes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// `Debug` shows the kind of key and none of its bytes, since a public key identifies its owner. A field taken on its
+/// own still prints.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PublicKey<'a> {
     /// An RSA key.
     Rsa {
@@ -23,6 +28,16 @@ pub enum PublicKey<'a> {
         /// The public point, coded as its curve requires.
         point: &'a [u8],
     },
+}
+
+impl fmt::Debug for PublicKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::Rsa { .. } => "Rsa",
+            Self::Ec { .. } => "Ec",
+        };
+        f.debug_struct(kind).finish_non_exhaustive()
+    }
 }
 
 impl<'a> PublicKey<'a> {
