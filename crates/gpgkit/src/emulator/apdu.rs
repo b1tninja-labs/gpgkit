@@ -5,6 +5,8 @@ use crate::Status;
 
 /// A command the card received.
 pub(super) struct Apdu<'a> {
+    /// Whether this is a command of a chain before the last.
+    pub(super) chained: bool,
     pub(super) instruction: u8,
     pub(super) p1: u8,
     pub(super) p2: u8,
@@ -21,14 +23,15 @@ impl<'a> Apdu<'a> {
         let [class, instruction, p1, p2, body @ ..] = bytes else {
             return Err(Status::WrongLength);
         };
-        match class {
-            0x00 => {}
+        let chained = match class {
+            0x00 => false,
+            0x10 => true,
             0x0C | 0x1C => return Err(Status::SecureMessagingNotSupported),
-            0x10 => return Err(Status::ChainingNotSupported),
             _ => return Err(Status::ClassNotSupported),
-        }
+        };
         let (data, expected) = lengths(body).ok_or(Status::WrongLength)?;
         Ok(Self {
+            chained,
             instruction: *instruction,
             p1: *p1,
             p2: *p2,

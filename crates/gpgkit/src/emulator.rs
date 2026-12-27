@@ -20,6 +20,8 @@ use crate::{APPLICATION_AID, DataObject, Instruction, KeyRef, PublicKey, Status}
 
 /// The longest command and the longest answer, status word included, that the card announces.
 const MAX_APDU: u16 = 2048;
+/// The most data a chain may add up to: what an extended length field can say.
+const MAX_CHAINED: usize = 0xFFFF;
 
 /// An operation the emulated card does not do, because it takes real cryptography or randomness.
 ///
@@ -97,6 +99,21 @@ impl From<NeedsCryptography> for Stop {
 /// The data field of a successful answer.
 type Outcome = Result<Vec<u8>, Stop>;
 
+/// The commands of a chain received so far (section 7.7).
+struct Chain {
+    instruction: u8,
+    p1: u8,
+    p2: u8,
+    data: Vec<u8>,
+}
+
+impl Chain {
+    /// Whether this command carries on the chain: the same instruction and parameter bytes.
+    fn continues_with(&self, apdu: &Apdu<'_>) -> bool {
+        (self.instruction, self.p1, self.p2) == (apdu.instruction, apdu.p1, apdu.p2)
+    }
+}
+
 /// What a reset of the card or a SELECT forgets.
 #[derive(Default)]
 struct Session {
@@ -107,6 +124,8 @@ struct Session {
     current: Option<(DataObject, usize)>,
     /// What is left of an answer, for GET RESPONSE.
     pending: Vec<u8>,
+    /// A chain that waits for its next command.
+    chain: Option<Chain>,
     /// The keys MANAGE SECURITY ENVIRONMENT gave to PSO: DECIPHER and INTERNAL AUTHENTICATE.
     decipher_key: Option<KeyRef>,
     authenticate_key: Option<KeyRef>,
@@ -182,9 +201,12 @@ impl EmulatedCard {
     /// [`NeedsCryptography`] where a card would have had to compute the answer.
     pub fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>, NeedsCryptography> {
         let pending = std::mem::take(&mut self.session.pending);
+        // Whatever comes next, well formed or not, ends the wait unless it carries the chain on.
+        let chain = self.session.chain.take();
         let outcome = Apdu::parse(command).map_err(Stop::Status).and_then(|apdu| {
-            let data = self.dispatch(&apdu, pending)?;
-            Ok((data, apdu.expected))
+            let expected = apdu.expected;
+            let data = self.join(&apdu, chain, pending)?;
+            Ok((data, expected))
         });
         match outcome {
             Ok((data, expected)) => Ok(self.answer(data, expected)),
@@ -207,19 +229,58 @@ impl EmulatedCard {
         data
     }
 
+    /// Stores a command of a chain, or runs the command with the data of the whole chain.
+    fn join(&mut self, apdu: &Apdu<'_>, chain: Option<Chain>, pending: Vec<u8>) -> Outcome {
+        let mut data = match chain {
+            Some(chain) if chain.continues_with(apdu) => chain.data,
+            Some(_) => return Err(Status::LastCommandOfChainExpected.into()),
+            None if apdu.chained => Vec::new(),
+            None => return self.dispatch(apdu, pending),
+        };
+        if data.len() + apdu.data.len() > MAX_CHAINED {
+            return Err(Status::WrongLength.into());
+        }
+        data.extend_from_slice(apdu.data);
+        if apdu.chained {
+            self.admit(apdu.instruction)?;
+            self.session.chain = Some(Chain {
+                instruction: apdu.instruction,
+                p1: apdu.p1,
+                p2: apdu.p2,
+                data,
+            });
+            return Ok(Vec::new());
+        }
+        self.dispatch(
+            &Apdu {
+                data: &data,
+                ..*apdu
+            },
+            pending,
+        )
+    }
+
+    /// Whether the card takes this instruction in the state it is in.
+    fn admit(&self, code: u8) -> Result<Instruction, Status> {
+        let instruction = Instruction::from_code(code).ok_or(Status::InstructionNotSupported)?;
+        let admitted = match instruction {
+            Instruction::Select => true,
+            // EF.ATR/INFO is not part of the application, so it needs no selection.
+            Instruction::GetDataOdd => !self.terminated,
+            Instruction::ActivateFile => self.session.selected,
+            _ => self.session.selected && !self.terminated,
+        };
+        if admitted {
+            Ok(instruction)
+        } else {
+            Err(Status::ConditionsNotSatisfied)
+        }
+    }
+
     fn dispatch(&mut self, apdu: &Apdu<'_>, pending: Vec<u8>) -> Outcome {
-        let instruction =
-            Instruction::from_code(apdu.instruction).ok_or(Status::InstructionNotSupported)?;
-        if instruction == Instruction::Select {
-            return self.select(apdu);
-        }
-        if !self.session.selected {
-            return Err(Status::ConditionsNotSatisfied.into());
-        }
-        if self.terminated && instruction != Instruction::ActivateFile {
-            return Err(Status::ConditionsNotSatisfied.into());
-        }
-        match instruction {
+        match self.admit(apdu.instruction)? {
+            Instruction::Select => self.select(apdu),
+            Instruction::GetDataOdd => objects::information_file(apdu),
             Instruction::Verify => self.verify(apdu),
             Instruction::ChangeReferenceData => self.change_reference_data(apdu),
             Instruction::ResetRetryCounter => self.reset_retry_counter(apdu),
@@ -240,10 +301,6 @@ impl EmulatedCard {
             }
             Instruction::TerminateDf => self.terminate(apdu),
             Instruction::ActivateFile => self.activate(apdu),
-            // SELECT was handled above; the card has no EF.ATR/INFO for the odd GET DATA to read.
-            Instruction::Select | Instruction::GetDataOdd => {
-                Err(Status::InstructionNotSupported.into())
-            }
         }
     }
 
