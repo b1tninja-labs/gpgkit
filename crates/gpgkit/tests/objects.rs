@@ -3,7 +3,7 @@
 
 use gpgkit::{
     AlgorithmAttributes, AlgorithmInformation, ApplicationId, ApplicationRelatedData,
-    CardholderData, EcUse, GeneralFeatures, HistoricalBytes, Kdf, KdfAlgorithm, KdfHash,
+    CardholderData, Curve, EcUse, GeneralFeatures, HistoricalBytes, Kdf, KdfAlgorithm, KdfHash,
     KeyInformation, KeyRef, KeyStatus, LifeCycle, ParseError, PasswordFormat, PasswordStatus,
     PublicKey, RsaImportFormat, SecureMessagingAlgorithm, SecuritySupport, Sex, TouchPolicy,
     UserInteraction, aes_cryptogram,
@@ -752,4 +752,113 @@ fn debug_output_does_not_show_a_public_key() {
     let second = PublicKey::Ec { point: &second };
     assert_eq!(debugged(&first), debugged(&second));
     assert_eq!(format!("{first:?}"), "Ec { .. }");
+}
+
+/// The curves of the annex (chapter 10): identifier and field size.
+const ANNEX: [(Curve, &[u8], usize); 6] = [
+    (
+        Curve::AnsiX9P256r1,
+        &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07],
+        32,
+    ),
+    (Curve::AnsiX9P384r1, &[0x2B, 0x81, 0x04, 0x00, 0x22], 48),
+    (Curve::AnsiX9P521r1, &[0x2B, 0x81, 0x04, 0x00, 0x23], 66),
+    (
+        Curve::BrainpoolP256r1,
+        &[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07],
+        32,
+    ),
+    (
+        Curve::BrainpoolP384r1,
+        &[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0B],
+        48,
+    ),
+    (
+        Curve::BrainpoolP512r1,
+        &[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0D],
+        64,
+    ),
+];
+
+fn ec(oid: &[u8]) -> AlgorithmAttributes<'_> {
+    AlgorithmAttributes::Ec {
+        usage: EcUse::Ecdsa,
+        oid,
+        import_with_public_key: false,
+    }
+}
+
+const RSA_ATTRIBUTES: AlgorithmAttributes<'static> = AlgorithmAttributes::Rsa {
+    modulus_bits: 2048,
+    exponent_bits: 32,
+    import: RsaImportFormat::Standard,
+};
+
+#[test]
+fn curve_identifiers_are_matched_against_the_annex() {
+    assert_eq!(Curve::ALL.len(), ANNEX.len());
+    for ((curve, oid, size), listed) in ANNEX.into_iter().zip(Curve::ALL) {
+        assert_eq!(listed, curve);
+        assert_eq!(Curve::from_oid(oid), Some(curve));
+        assert_eq!(curve.oid(), oid);
+        assert_eq!(curve.field_size(), size);
+        assert_eq!(ec(oid).curve(), Some(curve));
+        // A shorter or longer identifier names another curve or none.
+        assert_eq!(Curve::from_oid(&oid[..oid.len() - 1]), None);
+        assert_eq!(Curve::from_oid(&[oid, &[0x00]].concat()), None);
+    }
+    assert_eq!(ec(&[0x2A]).curve(), None);
+    assert_eq!(RSA_ATTRIBUTES.curve(), None);
+}
+
+#[test]
+fn public_key_lengths_are_checked_against_the_attributes() {
+    let bytes = [0x04; 300];
+    let rsa = |modulus, exponent| {
+        PublicKey::Rsa {
+            modulus: &bytes[..modulus],
+            exponent: &bytes[..exponent],
+        }
+        .check(&RSA_ATTRIBUTES)
+    };
+    assert_eq!(rsa(256, 4), Ok(()));
+    assert_eq!(rsa(256, 3), Ok(()));
+    assert_eq!(rsa(255, 4), Err(ParseError::Length(0x81)));
+    assert_eq!(rsa(257, 4), Err(ParseError::Length(0x81)));
+    assert_eq!(rsa(256, 0), Err(ParseError::Length(0x82)));
+    assert_eq!(rsa(256, 5), Err(ParseError::Length(0x82)));
+
+    let point = |length| PublicKey::Ec {
+        point: &bytes[..length],
+    };
+    for (_, oid, z) in ANNEX {
+        for length in 0..=2 * z + 2 {
+            let expected = if [z + 1, 2 * z, 2 * z + 1].contains(&length) {
+                Ok(())
+            } else {
+                Err(ParseError::Length(0x86))
+            };
+            assert_eq!(
+                point(length).check(&ec(oid)),
+                expected,
+                "{oid:02X?} {length}"
+            );
+        }
+    }
+
+    // Nothing is known of another curve or algorithm.
+    assert_eq!(point(1).check(&ec(&[0x2A])), Ok(()));
+    let other = AlgorithmAttributes::Other {
+        id: 0x16,
+        rest: &[],
+    };
+    assert_eq!(point(1).check(&other), Ok(()));
+
+    let kind = Err(ParseError::Value(0x7F49));
+    assert_eq!(point(65).check(&RSA_ATTRIBUTES), kind);
+    let modulus_and_exponent = PublicKey::Rsa {
+        modulus: &bytes[..256],
+        exponent: &bytes[..3],
+    };
+    assert_eq!(modulus_and_exponent.check(&ec(ANNEX[0].1)), kind);
 }

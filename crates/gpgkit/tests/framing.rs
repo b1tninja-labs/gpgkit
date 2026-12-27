@@ -1034,3 +1034,42 @@ fn put_data_checks_the_key_derivation_object_and_the_key_container() {
         assert_eq!(refused(keys, value), content(keys, error), "{value:02X?}");
     }
 }
+
+#[test]
+fn a_new_password_has_the_minimum_length() {
+    let limits = TransferLimits::default();
+    let framed = |command: Result<Command, FrameError>| command.unwrap().frame(&limits).map(drop);
+    let text = |length| vec![b'x'; length];
+    let short = |kind, min| Err(FrameError::PasswordTooShort { kind, min });
+    let user = || short(PasswordKind::User, 6);
+
+    // The old password is compared, not measured.
+    let change = |which, new| framed(Command::change_password(which, b"x", &text(new)));
+    assert_eq!(change(ChangeablePassword::User, 5), user());
+    assert_eq!(change(ChangeablePassword::User, 6), Ok(()));
+    assert_eq!(
+        change(ChangeablePassword::Admin, 7),
+        short(PasswordKind::Admin, 8)
+    );
+    assert_eq!(change(ChangeablePassword::Admin, 8), Ok(()));
+
+    let with_code = |new| framed(Command::reset_retry_counter_with_code(b"x", &text(new)));
+    assert_eq!(with_code(5), user());
+    assert_eq!(with_code(6), Ok(()));
+    let as_admin = |new| framed(Command::reset_retry_counter_as_admin(&text(new)));
+    assert_eq!(as_admin(5), user());
+    assert_eq!(as_admin(6), Ok(()));
+
+    // A password that is only presented has no minimum here, and `encode` checks none.
+    assert_eq!(framed(Command::verify(Password::Admin, b"x")), Ok(()));
+    let unchecked = Command::reset_retry_counter_as_admin(b"x").unwrap();
+    assert!(unchecked.encode(Encoding::Short).is_ok());
+    assert_eq!(
+        FrameError::PasswordTooShort {
+            kind: PasswordKind::Admin,
+            min: 8
+        }
+        .to_string(),
+        "a new admin password has at least 8 bytes"
+    );
+}

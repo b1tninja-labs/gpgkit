@@ -45,6 +45,13 @@ pub enum FrameError {
         /// The most bytes the card takes.
         max: u8,
     },
+    /// A new password is shorter than the specification allows.
+    PasswordTooShort {
+        /// Which one.
+        kind: PasswordKind,
+        /// The fewest bytes it may have.
+        min: u8,
+    },
     /// The card takes this password as a PIN block of 8 bytes, and it has another length.
     PinBlockLength(PasswordKind),
     /// The challenge asked for is longer than the card announces; 0 means it gives none.
@@ -75,6 +82,9 @@ impl fmt::Display for FrameError {
             }
             Self::PasswordTooLong { kind, max } => {
                 write!(f, "the card takes at most {max} bytes for the {kind}")
+            }
+            Self::PasswordTooShort { kind, min } => {
+                write!(f, "a new {kind} has at least {min} bytes")
             }
             Self::PinBlockLength(kind) => write!(f, "the {kind} is not a PIN block of 8 bytes"),
             Self::ChallengeTooLong { max } => {

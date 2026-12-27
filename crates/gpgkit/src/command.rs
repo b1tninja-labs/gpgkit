@@ -342,6 +342,8 @@ impl Command {
 
     /// CHANGE REFERENCE DATA: the old password followed by the new one. A wrong old one uses up a try.
     ///
+    /// The minimum length of the new one is checked by [`Command::frame`], not here.
+    ///
     /// # Errors
     ///
     /// [`FrameError::Empty`] if either is empty.
@@ -366,6 +368,8 @@ impl Command {
 
     /// RESET RETRY COUNTER with the resetting code: sets a new user password. A wrong code uses up a try.
     ///
+    /// The minimum length of the new password is checked by [`Command::frame`], not here.
+    ///
     /// # Errors
     ///
     /// [`FrameError::Empty`] if either is empty.
@@ -384,6 +388,8 @@ impl Command {
     }
 
     /// RESET RETRY COUNTER after the admin password was verified: sets a new user password.
+    ///
+    /// The minimum length of the new password is checked by [`Command::frame`], not here.
     ///
     /// # Errors
     ///
@@ -622,13 +628,15 @@ impl Command {
     ///
     /// The maximum lengths that are in the limits are checked first: of an object written with PUT DATA, of each
     /// password and resetting code and of a challenge. So are the two secure messaging keys, whose length the announced
-    /// algorithm fixes.
+    /// algorithm fixes. A new password of CHANGE REFERENCE DATA or RESET RETRY COUNTER has at least 6 bytes for the
+    /// user and 8 for the admin (sections 4.3.1, 7.2.3 and 7.2.4), whatever the limits hold.
     ///
     /// # Errors
     ///
     /// [`FrameError::ObjectTooLong`], [`FrameError::PasswordTooLong`], [`FrameError::PinBlockLength`],
-    /// [`FrameError::ChallengeTooLong`] or [`FrameError::ValueLength`] for what the card's announcements rule out, and
-    /// [`FrameError::TooLong`] if the card takes neither form of the command.
+    /// [`FrameError::ChallengeTooLong`] or [`FrameError::ValueLength`] for what the card's announcements rule out,
+    /// [`FrameError::PasswordTooShort`] for a new password under its minimum and [`FrameError::TooLong`] if the card
+    /// takes neither form of the command.
     pub fn frame(&self, limits: &TransferLimits) -> Result<Vec<Vec<u8>>, FrameError> {
         if let Some(capabilities) = limits.capabilities {
             self.check_capabilities(&capabilities)?;
@@ -636,6 +644,7 @@ impl Command {
         if let Some(status) = limits.password_status {
             self.check_passwords(&status)?;
         }
+        self.check_new_password()?;
         let most = limits.max_command.map_or(usize::MAX, usize::from);
         let single = |encoding| {
             self.encode(encoding)
@@ -777,6 +786,29 @@ impl Command {
                 }
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    /// The minimum length of a new password (sections 4.3.1, 7.2.3 and 7.2.4). The text counts characters or digits; a
+    /// character is at least a byte, and a PIN block or a derived value is longer than either minimum.
+    fn check_new_password(&self) -> Result<(), FrameError> {
+        if !matches!(
+            self.instruction,
+            Instruction::ChangeReferenceData | Instruction::ResetRetryCounter
+        ) {
+            return Ok(());
+        }
+        // The new password ends the data field of both.
+        let Some((kind, length)) = self.passwords.into_iter().flatten().last() else {
+            return Ok(());
+        };
+        let min = match kind {
+            PasswordKind::User => 6,
+            PasswordKind::ResettingCode | PasswordKind::Admin => 8,
+        };
+        if length < usize::from(min) {
+            return Err(FrameError::PasswordTooShort { kind, min });
         }
         Ok(())
     }

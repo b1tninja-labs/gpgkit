@@ -22,7 +22,7 @@ mod tlv;
 mod transfer;
 
 pub use aid::{APPLICATION_AID, AidError, ApplicationId};
-pub use algorithm::{AlgorithmAttributes, AlgorithmInformation, EcUse, RsaImportFormat};
+pub use algorithm::{AlgorithmAttributes, AlgorithmInformation, Curve, EcUse, RsaImportFormat};
 pub use command::{
     AssignableOperation, ChangeablePassword, Command, Encoding, Occurrence, Password, PasswordKind,
 };

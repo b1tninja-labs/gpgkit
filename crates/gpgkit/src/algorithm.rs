@@ -25,6 +25,73 @@ pub enum EcUse {
     Ecdh,
 }
 
+/// An elliptic curve of the specification's annex (chapter 10). A card may support others (section 4.4.3.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Curve {
+    /// ansix9p256r1.
+    AnsiX9P256r1,
+    /// ansix9p384r1.
+    AnsiX9P384r1,
+    /// ansix9p521r1.
+    AnsiX9P521r1,
+    /// brainpoolP256r1.
+    BrainpoolP256r1,
+    /// brainpoolP384r1.
+    BrainpoolP384r1,
+    /// brainpoolP512r1.
+    BrainpoolP512r1,
+}
+
+impl Curve {
+    /// Every curve of the annex, in its order.
+    pub const ALL: [Self; 6] = [
+        Self::AnsiX9P256r1,
+        Self::AnsiX9P384r1,
+        Self::AnsiX9P521r1,
+        Self::BrainpoolP256r1,
+        Self::BrainpoolP384r1,
+        Self::BrainpoolP512r1,
+    ];
+
+    /// The curve with this object identifier, coded as in the algorithm attributes: without tag and length.
+    #[must_use]
+    pub fn from_oid(oid: &[u8]) -> Option<Self> {
+        Self::ALL.into_iter().find(|curve| curve.oid() == oid)
+    }
+
+    /// The object identifier, without tag and length.
+    #[must_use]
+    pub const fn oid(self) -> &'static [u8] {
+        match self {
+            Self::AnsiX9P256r1 => &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07],
+            Self::AnsiX9P384r1 => &[0x2B, 0x81, 0x04, 0x00, 0x22],
+            Self::AnsiX9P521r1 => &[0x2B, 0x81, 0x04, 0x00, 0x23],
+            Self::BrainpoolP256r1 => &[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07],
+            Self::BrainpoolP384r1 => &[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0B],
+            Self::BrainpoolP512r1 => &[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0D],
+        }
+    }
+
+    /// The bytes of a field element: the size of the field rounded up to whole bytes (section 4.4.3.12).
+    #[must_use]
+    pub const fn field_size(self) -> usize {
+        match self {
+            Self::AnsiX9P256r1 | Self::BrainpoolP256r1 => 32,
+            Self::AnsiX9P384r1 | Self::BrainpoolP384r1 => 48,
+            Self::BrainpoolP512r1 => 64,
+            Self::AnsiX9P521r1 => 66,
+        }
+    }
+
+    /// Whether a public point of this many bytes fits: section 7.2.14 gives `z+1` or `2z`, and `2z+1` in the format
+    /// with the leading `04`.
+    pub(crate) const fn point_length_fits(self, length: usize) -> bool {
+        let z = self.field_size();
+        length == z + 1 || length == 2 * z || length == 2 * z + 1
+    }
+}
+
 /// The algorithm attributes of one key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -42,7 +109,8 @@ pub enum AlgorithmAttributes<'a> {
     Ec {
         /// Which of the two.
         usage: EcUse,
-        /// The object identifier of the curve, without tag and length. It is not checked against a list of curves.
+        /// The object identifier of the curve, without tag and length. Any is read; see
+        /// [`AlgorithmAttributes::curve`].
         oid: &'a [u8],
         /// Whether an imported key brings its public key.
         import_with_public_key: bool,
@@ -66,6 +134,15 @@ pub(crate) const fn tag(key: KeyRef) -> u16 {
 }
 
 impl<'a> AlgorithmAttributes<'a> {
+    /// The curve of the annex these attributes name, or `None` for another curve and for other algorithms.
+    #[must_use]
+    pub fn curve(&self) -> Option<Curve> {
+        match self {
+            Self::Ec { oid, .. } => Curve::from_oid(oid),
+            _ => None,
+        }
+    }
+
     /// Reads the value of the attributes of this key, without tag and length.
     ///
     /// # Errors

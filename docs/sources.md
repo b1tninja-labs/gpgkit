@@ -104,7 +104,8 @@ What `Command::frame` checks, and where it comes from:
 - The secure messaging keys `D1` and `D2`, alone or in `F4`, have 16 or 32 bytes by the announced AES algorithm
   (§4.4.2, "shall match"). `D5` is not tied to it.
 - `max_response` of `7F66` bounds no command: the card answers `61xx` for what is longer (§4.1.3.1).
-- Minimum lengths of passwords are not announced and are checked only for `D3` (8).
+- Minimum lengths of passwords are not announced. PUT DATA of `D3` is checked for 8 (§4.3.4), and a new password of
+  CHANGE REFERENCE DATA or RESET RETRY COUNTER for 6 (user) or 8 (admin).
 
 The KDF object and `F4`:
 
@@ -117,6 +118,23 @@ The KDF object and `F4`:
   is read as requiring both.
 - PUT DATA of `F9` and `F4` takes the value with or without the object's own tag and length, and sends it as given;
   §7.2.8 says only that simple objects go without. An empty value is not checked.
+
+Read for new password minima, public key lengths and curves, 2026-12-27, through `primarysource` `gnupg read`: §4.3,
+§4.3.1 to §4.3.4, §4.4.3.7, §4.4.3.9 to §4.4.3.12, §7.2.3, §7.2.4, §7.2.14 and chapter 10.
+
+- The minima are those of §4.3.1, §7.2.3 and §7.2.4 (§7.2.4: the user password only, which is all it sets). The text
+  counts characters or digits and `frame` counts bytes, so it never refuses a password that is long enough but passes
+  some with fewer characters of several bytes each. A PIN block of format 2 has 8 bytes (§7.2.2); the digits inside,
+  which §7.2.3 and §7.2.4 have the card count, are not checked. Nor are they for a derived value (§4.3.2).
+- A modulus is as long as the attributes say, in whole bytes. §4.4.3.9 relates the attributes to the output of
+  GENERATE ASYMMETRIC KEY PAIR and the example of §7.2.14 has 256 bytes for 2048 bits; the text does not say whether a
+  leading zero byte may be added, and one is refused.
+- The exponent of a public key is at most as long as the attributes say and not empty: §7.2.14 codes its own number of
+  bytes, and no length is fixed by the text.
+- A point is `z+1`, `2z` or `2z+1` bytes (§7.2.14), `z` the field size of the curve in chapter 10. The first byte is
+  not checked: the text names `04` for the uncompressed format and no byte for the others.
+- The six curve identifiers and names are those of chapter 10. §4.4.3.10 lets a card support others, so another
+  identifier is read and kept, and nothing about its lengths is checked.
 
 Read for the emulated card (rung 3), 2026-12-25: chapter 2, §4.1.2, §4.1.3, §4.2, §4.3, §4.4.3, §4.4.4, chapter 5,
 chapter 6, §7.1, §7.2.1 to §7.2.18, §7.4, §7.7 to §7.9 through `primarysource`; the tables of §4.4.1 and §4.4.2 and the

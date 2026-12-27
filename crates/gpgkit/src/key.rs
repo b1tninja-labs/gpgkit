@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::tlv;
-use crate::{AlgorithmAttributes, FrameError, RsaImportFormat};
+use crate::{AlgorithmAttributes, Curve, FrameError, RsaImportFormat};
 
 /// One of the application's three keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,24 +91,6 @@ impl fmt::Debug for PrivateKey<'_> {
     }
 }
 
-/// The field size in bytes of the curves in the specification's annex (chapter 10), by object identifier.
-fn field_size(oid: &[u8]) -> Option<usize> {
-    match oid {
-        // ansix9p256r1 and brainpoolP256r1.
-        [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
-        | [0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07] => Some(32),
-        // ansix9p384r1 and brainpoolP384r1.
-        [0x2B, 0x81, 0x04, 0x00, 0x22] | [0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0B] => {
-            Some(48)
-        }
-        // ansix9p521r1.
-        [0x2B, 0x81, 0x04, 0x00, 0x23] => Some(66),
-        // brainpoolP512r1.
-        [0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0D] => Some(64),
-        _ => None,
-    }
-}
-
 /// A part with the tag it has in the private key template, refused unless its length passes.
 fn part(tag: u16, value: &[u8], passes: impl Fn(usize) -> bool) -> Result<(), FrameError> {
     if value.is_empty() {
@@ -176,15 +158,13 @@ impl PrivateKey<'_> {
                 if public.is_some() != import_with_public_key {
                     return Err(FrameError::KeyForm);
                 }
-                let Some(size) = field_size(oid) else {
+                let Some(curve) = Curve::from_oid(oid) else {
                     return Ok(());
                 };
+                let size = curve.field_size();
                 part(0x92, private, |length| length == size)?;
                 if let Some(point) = public {
-                    // The text gives a point 2z or z+1 bytes, and 2z+1 in the format with the leading 04.
-                    part(0x99, point, |length| {
-                        length == size + 1 || length == 2 * size || length == 2 * size + 1
-                    })?;
+                    part(0x99, point, |length| curve.point_length_fits(length))?;
                 }
                 Ok(())
             }
