@@ -9,8 +9,8 @@ use gpgkit::{
     AssignableOperation, CardholderData, ChangeablePassword, Command, Crt, DataObject, EcUse,
     EmulatedCard, Encoding, ExtendedLength, FrameError, GeneralFeatures, HistoricalBytes, Kdf,
     KdfAlgorithm, KeyInformation, KeyRef, KeyStatus, LifeCycle, NeedsCryptography, Occurrence,
-    Password, PasswordStatus, PrivateKey, PublicKey, Response, RsaImportFormat, SecuritySupport,
-    Status, TouchPolicy, TransferLimits, UserInteraction,
+    Password, PasswordFormat, PasswordStatus, PrivateKey, PublicKey, Response, RsaImportFormat,
+    SecuritySupport, Status, TouchPolicy, TransferLimits, UserInteraction,
 };
 
 const OK: Status = Status::Success;
@@ -164,16 +164,8 @@ fn commands_it_cannot_take_apart_are_refused() {
             &[0x0C, 0xCA, 0x00, 0x4F, 0x00],
             Status::SecureMessagingNotSupported,
         ),
-        (
-            &[0x10, 0xCA, 0x00, 0x4F, 0x00],
-            Status::ChainingNotSupported,
-        ),
         (&[0x80, 0xCA, 0x00, 0x4F, 0x00], Status::ClassNotSupported),
         (&[0x00, 0xFF, 0x00, 0x00], Status::InstructionNotSupported),
-        (
-            &[0x00, 0xCB, 0x2F, 0x01, 0x00],
-            Status::InstructionNotSupported,
-        ),
         (&[0x00; 2049], Status::WrongLength),
     ] {
         assert_eq!(raw(&mut card, bytes).1, expected, "{:02X?}", &bytes[..2]);
@@ -198,7 +190,7 @@ fn application_related_data_round_trips() {
     assert!(capabilities.key_import() && capabilities.aes() && capabilities.kdf());
     assert!(capabilities.algorithm_attributes_changeable());
     assert!(!capabilities.secure_messaging() && !capabilities.get_challenge());
-    assert!(capabilities.manage_security_environment && !capabilities.pin_block_2);
+    assert!(capabilities.manage_security_environment && capabilities.pin_block_2);
     for key in [
         KeyRef::Signature,
         KeyRef::Decryption,
@@ -229,7 +221,15 @@ fn application_related_data_round_trips() {
     let historical = HistoricalBytes::parse(related.historical_bytes.unwrap()).unwrap();
     assert_eq!(historical.life_cycle, LifeCycle::Operational);
     assert!(historical.capabilities.unwrap().extended_length());
-    assert!(!historical.capabilities.unwrap().command_chaining());
+    assert!(historical.capabilities.unwrap().command_chaining());
+    assert!(
+        historical
+            .capabilities
+            .unwrap()
+            .extended_length_in_atr_info()
+    );
+    // Selection by full and partial name, data objects in EF.ATR/INFO.
+    assert_eq!(historical.service_data.unwrap().0, 0xD4);
 }
 
 #[test]
@@ -786,5 +786,303 @@ fn the_client_and_the_card_agree_on_the_announced_lengths() {
     assert_eq!(
         challenge.frame(&limits),
         Err(FrameError::ChallengeTooLong { max: 0 })
+    );
+}
+
+/// One link of a chain, or its last command, with a short data field.
+fn link(class: u8, instruction: u8, p1: u8, p2: u8, data: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(data.len()).unwrap();
+    [&[class, instruction, p1, p2, length], data].concat()
+}
+
+#[test]
+fn a_chain_runs_at_its_last_command() {
+    let mut card = admin();
+    let data = get(&mut card, DataObject::ApplicationRelatedData);
+    let related = ApplicationRelatedData::parse(&data).unwrap();
+    let capabilities = related.historical().unwrap().unwrap().capabilities;
+    // A terminal without extended length fields has to chain.
+    let short = TransferLimits::new(capabilities, None);
+    let certificate: Vec<u8> = (0..600u32).map(|i| i.to_le_bytes()[0]).collect();
+    let write = Command::put_data(DataObject::CardholderCertificate, &certificate).unwrap();
+    let chain = write.frame(&short).unwrap();
+    assert_eq!(chain.len(), 3);
+    let (last, links) = chain.split_last().unwrap();
+    for bytes in links {
+        assert_eq!(raw(&mut card, bytes), (Vec::new(), OK));
+    }
+    assert_eq!(raw(&mut card, last), (Vec::new(), OK));
+    assert_eq!(
+        get(&mut card, DataObject::CardholderCertificate),
+        certificate
+    );
+
+    // A password split over two commands is one password.
+    assert_eq!(raw(&mut card, &link(0x10, 0x20, 0x00, 0x82, b"123")).1, OK);
+    assert_eq!(raw(&mut card, &link(0x00, 0x20, 0x00, 0x82, b"456")).1, OK);
+    assert_eq!(password_status(&mut card).user_tries, 3);
+}
+
+#[test]
+fn another_command_ends_a_chain_unfinished() {
+    let mut card = admin();
+    let start = link(0x10, 0xDA, 0x00, 0x5B, b"Doe<<");
+    let end = link(0x00, 0xDA, 0x00, 0x5B, b"Jane");
+    let name = |card: &mut EmulatedCard| get(card, DataObject::CardholderRelatedData);
+    let empty = name(&mut card);
+    for other in [
+        // Another object, another instruction, and a further link of another object.
+        link(0x00, 0xDA, 0x5F, 0x50, b"Jane"),
+        link(0x00, 0xDB, 0x00, 0x5B, b"Jane"),
+        link(0x10, 0xDA, 0x5F, 0x50, b"Jane"),
+    ] {
+        assert_eq!(raw(&mut card, &start).1, OK);
+        assert_eq!(raw(&mut card, &other).1, Status::LastCommandOfChainExpected);
+        assert_eq!(name(&mut card), empty);
+        assert_eq!(get(&mut card, DataObject::Url), b"");
+    }
+    // What was dropped does not come back.
+    assert_eq!(raw(&mut card, &end).1, OK);
+    assert!(name(&mut card).windows(6).any(|w| w == b"\x5B\x04Jane"));
+
+    // A command that cannot be taken apart, and a reset, drop the chain too.
+    assert_eq!(raw(&mut card, &start).1, OK);
+    assert_eq!(raw(&mut card, &[0x00, 0xDA]).1, Status::WrongLength);
+    assert_eq!(raw(&mut card, &end).1, OK);
+    assert!(name(&mut card).windows(6).any(|w| w == b"\x5B\x04Jane"));
+    assert_eq!(raw(&mut card, &start).1, OK);
+    card.reset();
+    status(&mut card, &Command::select());
+    verify(&mut card, Password::Admin, b"12345678");
+    assert_eq!(raw(&mut card, &end).1, OK);
+    assert!(name(&mut card).windows(6).any(|w| w == b"\x5B\x04Jane"));
+}
+
+#[test]
+fn a_link_is_refused_where_the_command_would_be() {
+    let mut card = EmulatedCard::new();
+    let start = link(0x10, 0xDA, 0x00, 0x5B, b"Doe<<");
+    assert_eq!(raw(&mut card, &start).1, Status::ConditionsNotSatisfied);
+    status(&mut card, &Command::select());
+    let unknown = link(0x10, 0xFF, 0x00, 0x00, b"x");
+    assert_eq!(raw(&mut card, &unknown).1, Status::InstructionNotSupported);
+    for class in [0x0C, 0x1C] {
+        let secured = link(class, 0xDA, 0x00, 0x5B, b"x");
+        assert_eq!(
+            raw(&mut card, &secured).1,
+            Status::SecureMessagingNotSupported
+        );
+    }
+
+    // The joined data is no longer than an extended length field can say.
+    let mut part = vec![0x10, 0xDA, 0x00, 0x5B, 0x00, 0x07, 0xD0];
+    part.resize(part.len() + 2000, 0);
+    for _ in 0..32 {
+        assert_eq!(raw(&mut card, &part).1, OK);
+    }
+    assert_eq!(raw(&mut card, &part).1, Status::WrongLength);
+}
+
+/// A PIN block of format 2 for a made-up PIN.
+fn block(digits: &str) -> [u8; 8] {
+    let mut nibbles = vec![0x2, u8::try_from(digits.len()).unwrap()];
+    nibbles.extend(digits.bytes().map(|digit| digit - b'0'));
+    nibbles.resize(16, 0xF);
+    std::array::from_fn(|i| nibbles[2 * i] << 4 | nibbles[2 * i + 1])
+}
+
+/// The value of `C4` that only changes the format bits.
+const BLOCKS: [u8; 4] = [0x00, 0xFF, 0x7F, 0xFF];
+
+#[test]
+fn pin_blocks_of_format_2_are_checked_and_compared_by_their_digits() {
+    let mut card = admin();
+    assert_eq!(put(&mut card, DataObject::PasswordStatus, &BLOCKS), OK);
+    let status_bytes = password_status(&mut card);
+    assert_eq!(status_bytes.user_format, PasswordFormat::PinBlock2);
+    assert_eq!(status_bytes.admin_format, PasswordFormat::PinBlock2);
+    assert_eq!(status_bytes.user_max_length, 127);
+    assert_eq!(status_bytes.resetting_code_max_length, 127);
+
+    // The default passwords are digits, so their blocks verify.
+    assert_eq!(
+        block("123456"),
+        [0x26, 0x12, 0x34, 0x56, 0xFF, 0xFF, 0xFF, 0xFF]
+    );
+    assert_eq!(verify(&mut card, Password::User, &block("123456")), OK);
+    assert_eq!(verify(&mut card, Password::Admin, &block("12345678")), OK);
+
+    // What is not a block costs no try; other digits do.
+    let good = block("123456");
+    let with = |at: usize, byte: u8| {
+        let mut bad = good;
+        bad[at] = byte;
+        bad.to_vec()
+    };
+    for bad in [
+        b"123456".to_vec(),
+        b"12345678".to_vec(),
+        with(0, 0x16),
+        with(0, 0x23),
+        with(0, 0x2D),
+        with(1, 0x1A),
+        with(4, 0x0F),
+        with(7, 0xFE),
+        // Well formed but for a number of digits outside 4 to 12.
+        block("123").to_vec(),
+        block("1234567890123").to_vec(),
+        [&good[..], &[0xFF]].concat(),
+    ] {
+        assert_eq!(
+            verify(&mut card, Password::User, &bad),
+            BAD_DATA,
+            "{bad:02X?}"
+        );
+        let asked = Command::password_status(Password::User);
+        assert_eq!(
+            status(&mut card, &asked),
+            Status::NotVerified { retries: 3 }
+        );
+    }
+    assert_eq!(verify(&mut card, Password::User, &block("654321")), DENIED);
+    assert_eq!(password_status(&mut card).user_tries, 2);
+    // Too few digits for this password, but a block: a wrong password like any other.
+    assert_eq!(verify(&mut card, Password::User, &block("1234")), DENIED);
+    assert_eq!(password_status(&mut card).user_tries, 1);
+    assert_eq!(verify(&mut card, Password::User, &good), OK);
+}
+
+#[test]
+fn passwords_change_and_unblock_in_pin_blocks() {
+    let mut card = admin();
+    assert_eq!(put(&mut card, DataObject::PasswordStatus, &BLOCKS), OK);
+    let change = |which, old: &str, new: &str| {
+        Command::change_password(which, &block(old), &block(new)).unwrap()
+    };
+    let user = ChangeablePassword::User;
+    assert_eq!(
+        status(&mut card, &change(user, "123456", "24680")),
+        BAD_DATA
+    );
+    assert_eq!(status(&mut card, &change(user, "999999", "246802")), DENIED);
+    assert_eq!(password_status(&mut card).user_tries, 2);
+    assert_eq!(status(&mut card, &change(user, "123456", "246802")), OK);
+    assert_eq!(verify(&mut card, Password::User, &block("246802")), OK);
+    let admin_password = ChangeablePassword::Admin;
+    let short = change(admin_password, "12345678", "1357913");
+    assert_eq!(status(&mut card, &short), BAD_DATA);
+    let longest = change(admin_password, "12345678", "135791357913");
+    assert_eq!(status(&mut card, &longest), OK);
+    assert_eq!(
+        verify(&mut card, Password::Admin, &block("135791357913")),
+        OK
+    );
+
+    // The resetting code is written as a block and has at least 8 digits.
+    let code = DataObject::ResettingCode;
+    assert_eq!(put(&mut card, code, &block("7777777")), BAD_DATA);
+    assert_eq!(put(&mut card, code, b"77777777"), BAD_DATA);
+    assert_eq!(put(&mut card, code, &block("77777777")), OK);
+    let reset = |code: &str, new: &str| {
+        Command::reset_retry_counter_with_code(&block(code), &block(new)).unwrap()
+    };
+    assert_eq!(status(&mut card, &reset("88888888", "112233")), DENIED);
+    assert_eq!(password_status(&mut card).resetting_code_tries, 2);
+    assert_eq!(status(&mut card, &reset("77777777", "11223")), BAD_DATA);
+    assert_eq!(status(&mut card, &reset("77777777", "112233")), OK);
+    assert_eq!(verify(&mut card, Password::User, &block("112233")), OK);
+    let by_admin = Command::reset_retry_counter_as_admin(&block("445566")).unwrap();
+    assert_eq!(status(&mut card, &by_admin), OK);
+    assert_eq!(verify(&mut card, Password::User, &block("445566")), OK);
+    assert_eq!(put(&mut card, code, b""), OK);
+    assert_eq!(password_status(&mut card).resetting_code_tries, 0);
+}
+
+#[test]
+fn the_pin_format_is_one_for_all_passwords() {
+    let mut card = admin();
+    let object = DataObject::PasswordStatus;
+    for refused in [
+        // One password in blocks and the other not, and a changed maximum length.
+        [0x00, 0xFF, 0x7F, 0x7F],
+        [0x00, 0x7F, 0x7F, 0xFF],
+        [0x00, 0x88, 0x7F, 0xFF],
+        [0x00, 0xFF, 0x7F, 0x88],
+        [0x00, 0xFF, 0xFF, 0xFF],
+    ] {
+        assert_eq!(put(&mut card, object, &refused), BAD_DATA, "{refused:02X?}");
+    }
+    assert_eq!(put(&mut card, object, &BLOCKS), OK);
+    // The one-byte form leaves the format alone.
+    assert_eq!(put(&mut card, object, &[0x01]), OK);
+    let written = password_status(&mut card);
+    assert_eq!(written.user_format, PasswordFormat::PinBlock2);
+    assert!(written.signing_password_stays_verified);
+
+    // The client, told the format, will not send characters.
+    let data = get(&mut card, DataObject::ApplicationRelatedData);
+    let related = ApplicationRelatedData::parse(&data).unwrap();
+    let limits = TransferLimits::from_card(&related).unwrap();
+    let characters = Command::verify(Password::User, b"123456").unwrap();
+    assert!(matches!(
+        characters.frame(&limits),
+        Err(FrameError::PinBlockLength(_))
+    ));
+
+    // Back to characters, the same digits verify.
+    assert_eq!(put(&mut card, object, &[0x00, 0x7F, 0x7F, 0x7F]), OK);
+    assert_eq!(verify(&mut card, Password::User, b"123456"), OK);
+
+    // Termination and activation bring back the format of a new card.
+    assert_eq!(put(&mut card, object, &BLOCKS), OK);
+    assert_eq!(status(&mut card, &Command::terminate()), OK);
+    assert_eq!(status(&mut card, &Command::activate()), OK);
+    assert_eq!(
+        password_status(&mut card).user_format,
+        PasswordFormat::Utf8OrDerived
+    );
+}
+
+/// GET DATA with the odd instruction byte for all of `EF.ATR/INFO`.
+const READ_INFORMATION: [u8; 8] = [0x00, 0xCB, 0x2F, 0x01, 0x02, 0x5C, 0x00, 0x00];
+
+#[test]
+fn ef_atr_info_is_read_without_selection() {
+    let mut card = EmulatedCard::new();
+    let expected = [
+        0x7F, 0x66, 0x08, 0x02, 0x02, 0x08, 0x00, 0x02, 0x02, 0x08, 0x00, // 7F66
+        0x7F, 0x74, 0x03, 0x81, 0x01, 0x20, // 7F74
+    ];
+    assert_eq!(raw(&mut card, &READ_INFORMATION), (expected.to_vec(), OK));
+    // Reading it selects nothing.
+    let read = Command::get_data(DataObject::ApplicationIdentifier).unwrap();
+    assert_eq!(status(&mut card, &read), Status::ConditionsNotSatisfied);
+    status(&mut card, &Command::select());
+    assert_eq!(raw(&mut card, &READ_INFORMATION), (expected.to_vec(), OK));
+
+    for (bytes, refused) in [
+        // EF.DIR, which the card does not have, and an application data object.
+        (
+            &[0x00, 0xCB, 0x2F, 0x00, 0x02, 0x5C, 0x00, 0x00][..],
+            Status::FileNotFound,
+        ),
+        (
+            &[0x00, 0xCB, 0x00, 0x4F, 0x02, 0x5C, 0x00, 0x00],
+            Status::FileNotFound,
+        ),
+        (&[0x00, 0xCB, 0x2F, 0x01, 0x00], BAD_DATA),
+        (
+            &[0x00, 0xCB, 0x2F, 0x01, 0x03, 0x5C, 0x01, 0x4F, 0x00],
+            BAD_DATA,
+        ),
+    ] {
+        assert_eq!(raw(&mut card, bytes).1, refused, "{bytes:02X?}");
+    }
+
+    verify(&mut card, Password::Admin, b"12345678");
+    status(&mut card, &Command::terminate());
+    assert_eq!(
+        raw(&mut card, &READ_INFORMATION).1,
+        Status::ConditionsNotSatisfied
     );
 }

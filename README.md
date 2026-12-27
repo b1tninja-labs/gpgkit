@@ -6,7 +6,7 @@ Status: early. The identifiers of the OpenPGP card application (application iden
 object tags, status words) are typed, and its commands and answers are framed: `Command` builds the bytes and says
 whether sending them can use up a password try or destroy a key; long data is split into a chain or given extended
 length fields as the card reports, after the maximum lengths the card announces for objects, passwords and challenges
-are checked; `Response` splits an answer. `EmulatedCard` answers unchained commands from
+are checked and a new password is held to the specification's minimum; `Response` splits an answer. `EmulatedCard` answers commands, chained ones included, from
 memory, says in its application identifier that it is for test use, and does no cryptography. Secure messaging is
 not built, and nothing talks to a card.
 

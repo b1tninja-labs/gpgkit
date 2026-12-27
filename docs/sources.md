@@ -140,15 +140,33 @@ Read for the emulated card (rung 3), 2026-12-25: chapter 2, §4.1.2, §4.1.3, §
 chapter 6, §7.1, §7.2.1 to §7.2.18, §7.4, §7.7 to §7.9 through `primarysource`; the tables of §4.4.1 and §4.4.2 and the
 curve identifiers of chapter 10 from `pdftotext -raw` of the stored file.
 
+Read for chaining, PIN block format 2 and `EF.ATR/INFO` in the emulated card, 2026-12-27, through `primarysource`
+`gnupg read`: §4.1.3, §4.3.3, §4.4.3.7, §6.1, §7.1, §7.2.2 to §7.2.4, §7.2.6, §7.2.8, §7.2.9, §7.4, §7.7 and §7.9; §4.3.1,
+§4.3.2, §4.3.4, §6.2 and the `C4` rows of §4.4.1 and §4.4.2 from `pdftotext` of the stored file. The layout of PIN block
+format 2 (§7.2.2) is a picture on page 54 that no text extraction shows; it was read from the image in the stored file.
+
 The emulated card takes these from the text, the first where it says two things:
 
 - GET DATA of a constructed object answers without the object's own tag and length, as the example of §7.2.6 does;
   `7F49` has them.
-- §4.3.4 gives the resetting code at least 8 characters, so the card refuses a shorter one.
+- §4.3.4 gives the resetting code at least 8 characters, so the card refuses a shorter one. In a PIN block that is 8
+  digits.
+- A PIN block of format 2 is 8 bytes: the half byte `2`, the number of digits (4 to 12), the digits (0 to 9), then `F`
+  to the end (§7.2.2, taken there from `ISO 9564-3`, which was not read). CHANGE REFERENCE DATA and RESET RETRY
+  COUNTER take two blocks side by side (§7.2.3, §7.2.4). The minimum digits are those of the password (§4.3.3).
+- Bit 8 of the second and fourth byte of `C4` chooses the format, and the maximum lengths there do not change
+  (§4.4.2).
+- A chain is commands with class `10` and a last one with `00`, all with the same instruction and parameter bytes; the
+  card joins their data and runs the command at the last (§7.4, §7.7).
+- `00CB 2F01 02 5C00 00` reads all of `EF.ATR/INFO` (§4.1.3): `7F66`, and `7F74` since the card has a button.
+- The historical bytes announce chaining, extended length and the information in `EF.ATR/INFO` (§6.1), and in the card
+  service data that its objects are read with GET DATA as BER-TLV (§6.2).
 
 Assumptions of the emulated card. The text does not settle these; each is a choice, not something a card was seen to do:
 
 - Before SELECT, and after TERMINATE DF, every other command (ACTIVATE FILE excepted once terminated) answers `6985`.
+  The one other exception is GET DATA with the odd instruction byte before a termination: `EF.ATR/INFO` is outside the
+  application, so it is read with or without a selection, and reading it selects nothing.
 - SELECT takes the application identifier or any prefix of it of at least 6 bytes, answers with no data and forgets
   every verification, also when it answers `6A82`.
 - A wrong password, of whatever length, costs a try, answers `6982` and ends that verification; a password that blocks
@@ -167,10 +185,26 @@ Assumptions of the emulated card. The text does not settle these; each is a choi
 - An enabled user interaction flag answers `6600`, since nobody presses the button. The second byte of a flag must be
   the button, `20`.
 - The secure messaging keys and certificate are not there (`6A88`); of the AES key only its presence is kept.
+- Any instruction may be chained, since no command block of §7.2 says which may. A command of a chain before the last
+  answers `9000`, or what the card's state or an unknown instruction would answer the whole command; everything else is
+  checked at the last. It may be of any length up to the card's maximum, also none.
+- A command that does not carry a chain on answers `6883`, is not run, and the chain is dropped. A command that cannot
+  be taken apart drops it too, as does a reset. The data of a chain is at most 65535 bytes, then `6700`.
+- What the card keeps of a password is its characters. A PIN block is read as the characters of its digits, so a
+  password of digits survives a change of format in either direction, and one with other characters, or more than 12,
+  cannot be given in a block.
+- Both bytes of `C4` must name the same format (§4.3.3 says it holds for all passwords); otherwise `6A80`.
+- Where a PIN block is due, data that is none (wrong length, control half byte, digit count, digit or fill) answers
+  `6A80` and costs no try; in VERIFY it ends that verification. A well formed block with other digits, too few for the
+  password included, is a wrong password. A blocked password answers `6983` whatever it is given.
+- The card does not refuse a PIN block format next to a KDF object, though a derived password is no string of digits.
+- `EF.ATR/INFO` is read only whole: a data field other than `5C00` answers `6A80`, another file identifier, `EF.DIR`
+  (`2F00`) included, `6A82`.
 
 The card's own choices, within what the text allows: version 3.4, manufacturer `FFFF` (one of the two values reserved
 for test purposes) and serial number `EMUL`; a button; commands and answers of at most 2048 bytes; certificates of at
 most 2000 bytes; other objects without a length of their own at most 255; passwords at most 127; RSA with 2048 bits and
-the six curves of chapter 10; extended capabilities without secure messaging, GET CHALLENGE and PIN block format 2.
+the six curves of chapter 10; extended capabilities with PIN block format 2 and without secure messaging and GET
+CHALLENGE; command chaining, though it also takes extended length.
 The staged public key of `EmulatedCard::stage_generated_key` is not in the specification: it stands in for the key
 generation the card does not do.

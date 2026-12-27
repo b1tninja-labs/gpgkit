@@ -1,8 +1,9 @@
-//! SELECT DATA, GET DATA, GET NEXT DATA and PUT DATA (specification sections 4.4, 5 and 7.2.5 to 7.2.8).
+//! SELECT DATA, GET DATA, GET NEXT DATA and PUT DATA (specification sections 4.4, 5 and 7.2.5 to 7.2.8), and
+//! `EF.ATR/INFO` (section 4.1.3).
 
 use super::apdu::Apdu;
 use super::keys::Keys;
-use super::password::{ADMIN, MAX_LENGTH, USER};
+use super::password::{ADMIN, USER};
 use super::{EmulatedCard, MAX_APDU, Outcome};
 use crate::command::{readable, writable};
 use crate::tlv;
@@ -14,16 +15,19 @@ const MAX_CERTIFICATE: u16 = 2000;
 const MAX_SPECIAL: u16 = 255;
 /// The feature byte of general feature management: a button.
 const BUTTON: u8 = 0x20;
+/// The file identifier of `EF.ATR/INFO` (section 4.1.3).
+const ATR_INFO: [u8; 2] = [0x2F, 0x01];
 /// Key import, password status changeable, private use objects, changeable algorithm attributes, AES and the key
 /// derivation function; no secure messaging and no GET CHALLENGE.
 const FLAGS: u8 = 0x3F;
 
-/// Selection by full and partial name, extended length without command chaining, and the operational state of a card
-/// with life cycle management. A terminated application gives nothing to read, so no other state is ever read.
+/// Selection by full and partial name, data objects in `EF.ATR/INFO`, command chaining, extended length, and the
+/// operational state of a card with life cycle management. A terminated application gives nothing to read, so no other
+/// state is ever read.
 const HISTORICAL_BYTES: [u8; 10] = [
     0x00, // category indicator
-    0x31, 0xC0, // card service data
-    0x73, 0x00, 0x00, 0x40, // card capabilities
+    0x31, 0xD4, // card service data
+    0x73, 0x00, 0x00, 0xE0, // card capabilities
     0x05, // life cycle status
     0x90, 0x00, // processing status
 ];
@@ -99,10 +103,26 @@ fn extended_capabilities() -> Vec<u8> {
         certificate_low,
         special_high,
         special_low,
-        // No PIN block format 2; MANAGE SECURITY ENVIRONMENT.
-        0x00,
+        // PIN block format 2; MANAGE SECURITY ENVIRONMENT.
+        0x01,
         0x01,
     ]
+}
+
+/// GET DATA with the odd instruction byte: every data object of `EF.ATR/INFO` at once, each with its tag and length.
+pub(super) fn information_file(apdu: &Apdu<'_>) -> Outcome {
+    if [apdu.p1, apdu.p2] != ATR_INFO {
+        return Err(Status::FileNotFound.into());
+    }
+    // A tag list (5C) of no tags.
+    if apdu.data != [0x5C, 0x00] {
+        return Err(Status::IncorrectData.into());
+    }
+    Ok([
+        object(0x7F66, &extended_length()),
+        object(0x7F74, &general_features()),
+    ]
+    .concat())
 }
 
 /// The index of the user interaction flag or certificate that a tag or occurrence stands for.
@@ -350,16 +370,7 @@ impl EmulatedCard {
             D::AlgorithmAttributesAuthentication => {
                 keys.set_attributes(KeyRef::Authentication, value)?;
             }
-            D::PasswordStatus => {
-                // One byte, or four of which the three lengths must stay as they are.
-                let ([validity] | [validity, MAX_LENGTH, MAX_LENGTH, MAX_LENGTH]) = *value else {
-                    return Err(Status::IncorrectData);
-                };
-                if validity > 0x01 {
-                    return Err(Status::IncorrectData);
-                }
-                passwords.signing_stays_verified = validity;
-            }
+            D::PasswordStatus => passwords.put_status(value)?,
             D::FingerprintSignature => keys.slot(KeyRef::Signature).fingerprint = fixed(value)?,
             D::FingerprintDecryption => keys.slot(KeyRef::Decryption).fingerprint = fixed(value)?,
             D::FingerprintAuthentication => {
