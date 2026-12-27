@@ -2,10 +2,11 @@
 //! here is made up.
 
 use gpgkit::{
-    AlgorithmAttributes, AlgorithmInformation, ApplicationRelatedData, CardholderData, EcUse,
-    GeneralFeatures, HistoricalBytes, Kdf, KdfAlgorithm, KdfHash, KeyInformation, KeyRef,
-    KeyStatus, LifeCycle, ParseError, PasswordFormat, PasswordStatus, PublicKey, RsaImportFormat,
-    SecureMessagingAlgorithm, SecuritySupport, Sex, TouchPolicy, UserInteraction, aes_cryptogram,
+    AlgorithmAttributes, AlgorithmInformation, ApplicationId, ApplicationRelatedData,
+    CardholderData, EcUse, GeneralFeatures, HistoricalBytes, Kdf, KdfAlgorithm, KdfHash,
+    KeyInformation, KeyRef, KeyStatus, LifeCycle, ParseError, PasswordFormat, PasswordStatus,
+    PublicKey, RsaImportFormat, SecureMessagingAlgorithm, SecuritySupport, Sex, TouchPolicy,
+    UserInteraction, aes_cryptogram,
 };
 
 /// A data object with its tag and length.
@@ -674,4 +675,63 @@ fn each_remaining_bit_and_value_has_its_own_meaning() {
             Ok(AlgorithmAttributes::Rsa { import, .. }) if import == format
         ));
     }
+}
+
+/// Every way `Debug` formats a value: plain, indented and with hexadecimal integers.
+fn debugged<T: std::fmt::Debug>(value: &T) -> [String; 4] {
+    [
+        format!("{value:?}"),
+        format!("{value:#?}"),
+        format!("{value:x?}"),
+        format!("{value:#X?}"),
+    ]
+}
+
+#[test]
+fn debug_output_does_not_show_the_serial_number() {
+    let mut other = AID;
+    other[10..14].copy_from_slice(&[0x5E, 0x6F, 0x70, 0x81]);
+    let first = ApplicationId::parse(&AID).unwrap();
+    let second = ApplicationId::parse(&other).unwrap();
+    assert_ne!(first.serial, second.serial);
+    assert_eq!(debugged(&first), debugged(&second));
+    assert_eq!(
+        format!("{first:?}"),
+        "ApplicationId { version: [3, 4], manufacturer: 0, .. }"
+    );
+}
+
+#[test]
+fn debug_output_does_not_show_what_identifies_a_card() {
+    // Made up: the two differ in the serial number, the fingerprints and the historical bytes only.
+    let answer = |serial: u8, fingerprint: u8, historical: u8| {
+        let mut aid = AID;
+        aid[10..14].fill(serial);
+        // A compact object the parser skips; it can hold anything.
+        let history = [0x00, 0x62, historical, historical, 0x05, 0x90, 0x00];
+        let discretionary = [
+            object(0xC5, &[fingerprint; 60]),
+            object(0xC6, &[fingerprint.wrapping_add(1); 60]),
+        ]
+        .concat();
+        [
+            object(0x4F, &aid),
+            object(0x5F52, &history),
+            object(0x73, &discretionary),
+        ]
+        .concat()
+    };
+    let first = answer(0x11, 0x22, 0x33);
+    let second = answer(0x44, 0x55, 0x66);
+    let first = ApplicationRelatedData::parse(&first).unwrap();
+    let second = ApplicationRelatedData::parse(&second).unwrap();
+    assert_ne!(first.application_id, second.application_id);
+    assert_ne!(first.historical_bytes, second.historical_bytes);
+    assert_ne!(first.fingerprints, second.fingerprints);
+    assert_ne!(first.ca_fingerprints, second.ca_fingerprints);
+    assert_eq!(debugged(&first), debugged(&second));
+
+    // Whether the card sent the objects still shows.
+    let empty = ApplicationRelatedData::parse(&[]).unwrap();
+    assert_ne!(format!("{first:?}"), format!("{empty:?}"));
 }

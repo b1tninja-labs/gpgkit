@@ -11,7 +11,9 @@ pub const APPLICATION_AID: [u8; 6] = [0xD2, 0x76, 0x00, 0x01, 0x24, 0x01];
 const FULL_LENGTH: usize = 16;
 
 /// A card's full application identifier, taken apart. The two reserved bytes at the end are not kept or checked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// The serial number tells one person's card from another, so the `Debug` output never shows it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ApplicationId {
     /// The application version as the card codes it: main then secondary version, each in binary-coded decimal.
     pub version: [u8; 2],
@@ -19,6 +21,15 @@ pub struct ApplicationId {
     pub manufacturer: u16,
     /// The serial number, unique for one manufacturer.
     pub serial: u32,
+}
+
+impl fmt::Debug for ApplicationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApplicationId")
+            .field("version", &self.version)
+            .field("manufacturer", &self.manufacturer)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ApplicationId {

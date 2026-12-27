@@ -382,7 +382,10 @@ impl UserInteraction {
 /// Every field is optional here: which objects a card must send depends on what it supports. An object that is there
 /// and wrong fails the whole answer. Only what is inside the historical bytes waits until it is asked for; their
 /// limit of 15 bytes is checked with the rest.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The `Debug` output shows whether the fingerprints and the historical bytes are there, never what they hold, and no
+/// serial number. A field taken on its own, such as `fingerprints`, is a plain array and shows its bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApplicationRelatedData<'a> {
     /// The full application identifier.
     pub application_id: Option<ApplicationId>,
@@ -408,6 +411,50 @@ pub struct ApplicationRelatedData<'a> {
     pub key_information: Option<KeyInformation>,
     /// The user interaction flags.
     pub user_interaction: PerKey<Option<UserInteraction>>,
+}
+
+/// Stands in `Debug` output for a value that identifies the card.
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")
+    }
+}
+
+impl fmt::Debug for ApplicationRelatedData<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Taken apart in full, so that a new field cannot be left out without a decision.
+        let Self {
+            application_id,
+            historical_bytes,
+            extended_length,
+            general_features,
+            capabilities,
+            algorithms,
+            password_status,
+            fingerprints,
+            ca_fingerprints,
+            generation_times,
+            key_information,
+            user_interaction,
+        } = self;
+        f.debug_struct("ApplicationRelatedData")
+            .field("application_id", application_id)
+            // The parser skips objects it does not know, and those can hold anything.
+            .field("historical_bytes", &historical_bytes.map(|_| Redacted))
+            .field("extended_length", extended_length)
+            .field("general_features", general_features)
+            .field("capabilities", capabilities)
+            .field("algorithms", algorithms)
+            .field("password_status", password_status)
+            .field("fingerprints", &fingerprints.map(|_| Redacted))
+            .field("ca_fingerprints", &ca_fingerprints.map(|_| Redacted))
+            .field("generation_times", generation_times)
+            .field("key_information", key_information)
+            .field("user_interaction", user_interaction)
+            .finish()
+    }
 }
 
 impl<'a> ApplicationRelatedData<'a> {
