@@ -182,6 +182,9 @@ Assumptions of the emulated card. The text does not settle these; each is a choi
 - An imported key needs exactly the parts its attributes name, in the order of the tags. Only the public parts are kept.
   A point is `04`, x and y; the field sizes are read from the curve names of chapter 10.
 - Deciphering with an ECDH key takes the cipher data object; internal authentication with one answers `6985`.
+- The card announces no GET CHALLENGE (§4.4.3.7) and answers it as an instruction it does not have, `6D00`, whatever
+  its state: §7.9 gives that status to an instruction that is not supported, and §7.2.15 calls the command optional
+  without saying what a card without it answers.
 - An enabled user interaction flag answers `6600`, since nobody presses the button. The second byte of a flag must be
   the button, `20`.
 - The secure messaging keys and certificate are not there (`6A88`); of the AES key only its presence is kept.

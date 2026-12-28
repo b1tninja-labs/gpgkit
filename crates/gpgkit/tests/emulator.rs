@@ -6,9 +6,9 @@ use std::num::NonZeroU16;
 
 use gpgkit::{
     AlgorithmAttributes, AlgorithmInformation, ApplicationId, ApplicationRelatedData,
-    AssignableOperation, CardholderData, ChangeablePassword, Command, Crt, DataObject, EcUse,
-    EmulatedCard, Encoding, ExtendedLength, FrameError, GeneralFeatures, HistoricalBytes, Kdf,
-    KdfAlgorithm, KeyInformation, KeyRef, KeyStatus, LifeCycle, NeedsCryptography, Occurrence,
+    AssignableOperation, CardholderData, ChangeablePassword, Command, Crt, Curve, DataObject,
+    EcUse, EmulatedCard, Encoding, ExtendedLength, FrameError, GeneralFeatures, HistoricalBytes,
+    Kdf, KdfAlgorithm, KeyInformation, KeyRef, KeyStatus, LifeCycle, NeedsCryptography, Occurrence,
     Password, PasswordFormat, PasswordStatus, PrivateKey, PublicKey, Response, RsaImportFormat,
     SecuritySupport, Status, TouchPolicy, TransferLimits, UserInteraction,
 };
@@ -628,6 +628,29 @@ fn elliptic_curve_keys_round_trip() {
 }
 
 #[test]
+fn every_curve_of_the_annex_is_taken_with_its_field_size() {
+    let mut card = admin();
+    let key = KeyRef::Authentication;
+    for curve in Curve::ALL {
+        let attributes = [&[0x13][..], curve.oid()].concat();
+        let object = DataObject::AlgorithmAttributesAuthentication;
+        assert_eq!(put(&mut card, object, &attributes), OK, "{curve:?}");
+        let short = vec![0x22; curve.field_size() - 1];
+        let private = PrivateKey::Ec {
+            private: &short,
+            public: None,
+        };
+        assert_eq!(import(&mut card, key, &private), BAD_DATA, "{curve:?}");
+        let whole = vec![0x22; curve.field_size()];
+        let private = PrivateKey::Ec {
+            private: &whole,
+            public: None,
+        };
+        assert_eq!(import(&mut card, key, &private), OK, "{curve:?}");
+    }
+}
+
+#[test]
 fn signing_checks_everything_and_then_refuses() {
     let mut card = admin();
     let sign = Command::sign(&[0x33; 51]).unwrap();
@@ -715,11 +738,24 @@ fn aes_needs_a_key_and_whole_blocks() {
         refusal(&mut card, &decipher),
         NeedsCryptography::Decipherment
     );
+}
+
+#[test]
+fn get_challenge_is_not_an_instruction_of_this_card() {
+    const UNKNOWN: Status = Status::InstructionNotSupported;
     let challenge = Command::get_challenge(NonZeroU16::new(8).unwrap());
-    assert_eq!(
-        refusal(&mut card, &challenge),
-        NeedsCryptography::RandomBytes
-    );
+    // Like any instruction the card does not have, before and after selection and as a link of a chain.
+    let mut card = EmulatedCard::new();
+    assert_eq!(status(&mut card, &challenge), UNKNOWN);
+    let mut card = selected();
+    assert_eq!(status(&mut card, &challenge), UNKNOWN);
+    assert_eq!(raw(&mut card, &[0x10, 0x84, 0x00, 0x00]).1, UNKNOWN);
+    // The refused link left no chain behind.
+    assert_eq!(status(&mut card, &Command::select()), OK);
+    // The card says so beforehand.
+    let data = get(&mut card, DataObject::ApplicationRelatedData);
+    let data = ApplicationRelatedData::parse(&data).unwrap();
+    assert!(!data.capabilities.unwrap().get_challenge());
 }
 
 #[test]

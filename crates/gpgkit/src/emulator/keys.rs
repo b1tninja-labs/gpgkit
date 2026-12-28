@@ -5,19 +5,7 @@ use super::apdu::Apdu;
 use super::password::{ADMIN, SIGNING, USER};
 use super::{EmulatedCard, KeyDoesNotFit, NeedsCryptography, Outcome, Stop};
 use crate::tlv;
-use crate::{AlgorithmAttributes, EcUse, KeyRef, PublicKey, RsaImportFormat, Status};
-
-/// The curves of section 10: the object identifier and the bytes of a field element.
-const CURVES: [(&[u8], usize); 6] = [
-    // ansix9p256r1, ansix9p384r1, ansix9p521r1
-    (&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07], 32),
-    (&[0x2B, 0x81, 0x04, 0x00, 0x22], 48),
-    (&[0x2B, 0x81, 0x04, 0x00, 0x23], 66),
-    // brainpoolP256r1, brainpoolP384r1, brainpoolP512r1
-    (&[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07], 32),
-    (&[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0B], 48),
-    (&[0x2B, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0D], 64),
-];
+use crate::{AlgorithmAttributes, Curve, EcUse, KeyRef, PublicKey, RsaImportFormat, Status};
 
 /// RSA with a modulus of 2048 bits and an exponent of 32, in this import format.
 const fn rsa(format: u8) -> [u8; 6] {
@@ -32,19 +20,12 @@ fn supported(key: KeyRef) -> Vec<Vec<u8>> {
         0x13
     };
     let mut out: Vec<Vec<u8>> = [0x01, 0x00, 0x03].map(|format| rsa(format).to_vec()).into();
-    for (oid, _) in CURVES {
-        let plain = [&[id][..], oid].concat();
+    for curve in Curve::ALL {
+        let plain = [&[id][..], curve.oid()].concat();
         out.push([&plain[..], &[0xFF]].concat());
         out.push(plain);
     }
     out
-}
-
-fn field_size(oid: &[u8]) -> Option<usize> {
-    CURVES
-        .iter()
-        .find(|(known, _)| *known == oid)
-        .map(|&(_, size)| size)
 }
 
 /// A public key the card holds.
@@ -85,8 +66,10 @@ impl Public {
                     && exponent.len() <= usize::from(exponent_bits.div_ceil(8))
             }
             // An uncompressed point: 04, x, y.
-            (Self::Ec { point }, AlgorithmAttributes::Ec { oid, .. }) => field_size(oid)
-                .is_some_and(|size| point.len() == 1 + 2 * size && point.first() == Some(&0x04)),
+            (Self::Ec { point }, AlgorithmAttributes::Ec { oid, .. }) => Curve::from_oid(oid)
+                .is_some_and(|curve| {
+                    point.len() == 1 + 2 * curve.field_size() && point.first() == Some(&0x04)
+                }),
             _ => false,
         }
     }
@@ -286,7 +269,9 @@ impl Keys {
                 import_with_public_key,
                 ..
             } => {
-                let size = field_size(oid).ok_or(Status::IncorrectData)?;
+                let size = Curve::from_oid(oid)
+                    .ok_or(Status::IncorrectData)?
+                    .field_size();
                 match *parts {
                     [(0x92, private)] if !import_with_public_key && private.len() == size => None,
                     [(0x92, private), (0x99, point)]
@@ -455,8 +440,10 @@ impl EmulatedCard {
                     cryptogram.len() == usize::from(modulus_bits / 8)
                 }
                 (AlgorithmAttributes::Ec { oid, .. }, [0xA6, ..]) => external_point(data)
-                    .zip(field_size(oid))
-                    .is_some_and(|(point, size)| point.len() == 1 + 2 * size && point[0] == 0x04),
+                    .zip(Curve::from_oid(oid))
+                    .is_some_and(|(point, curve)| {
+                        point.len() == 1 + 2 * curve.field_size() && point[0] == 0x04
+                    }),
                 _ => false,
             };
             if !fits {

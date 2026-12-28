@@ -42,8 +42,6 @@ pub enum NeedsCryptography {
     Encipherment,
     /// INTERNAL AUTHENTICATE.
     Authentication,
-    /// GET CHALLENGE.
-    RandomBytes,
 }
 
 impl fmt::Display for NeedsCryptography {
@@ -55,7 +53,6 @@ impl fmt::Display for NeedsCryptography {
             Self::Decipherment => "deciphering",
             Self::Encipherment => "enciphering",
             Self::Authentication => "authentication",
-            Self::RandomBytes => "random bytes",
         };
         write!(f, "the emulated card does not do {operation}")
     }
@@ -264,6 +261,8 @@ impl EmulatedCard {
     fn admit(&self, code: u8) -> Result<Instruction, Status> {
         let instruction = Instruction::from_code(code).ok_or(Status::InstructionNotSupported)?;
         let admitted = match instruction {
+            // The extended capabilities announce none, so the card has no such instruction.
+            Instruction::GetChallenge => return Err(Status::InstructionNotSupported),
             Instruction::Select => true,
             // EF.ATR/INFO is not part of the application, so it needs no selection.
             Instruction::GetDataOdd => !self.terminated,
@@ -294,11 +293,8 @@ impl EmulatedCard {
             Instruction::InternalAuthenticate => self.internal_authenticate(apdu),
             Instruction::ManageSecurityEnvironment => self.manage_security_environment(apdu),
             Instruction::GetResponse => get_response(apdu, pending),
-            Instruction::GetChallenge => {
-                apdu.parameters(0x00, 0x00)?;
-                apdu.no_data()?;
-                Err(NeedsCryptography::RandomBytes.into())
-            }
+            // Refused by `admit`.
+            Instruction::GetChallenge => Err(Status::InstructionNotSupported.into()),
             Instruction::TerminateDf => self.terminate(apdu),
             Instruction::ActivateFile => self.activate(apdu),
         }
