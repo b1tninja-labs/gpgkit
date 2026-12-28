@@ -24,7 +24,8 @@ mod transfer;
 pub use aid::{APPLICATION_AID, AidError, ApplicationId};
 pub use algorithm::{AlgorithmAttributes, AlgorithmInformation, Curve, EcUse, RsaImportFormat};
 pub use command::{
-    AssignableOperation, ChangeablePassword, Command, Encoding, Occurrence, Password, PasswordKind,
+    AssignableOperation, ChangeablePassword, Command, ElementaryFile, Encoding, Occurrence,
+    Password, PasswordKind,
 };
 pub use data::{
     ApplicationRelatedData, CardholderData, ExtendedCapabilities, ExtendedLength, Fingerprint,

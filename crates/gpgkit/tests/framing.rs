@@ -5,10 +5,10 @@ use std::num::NonZeroU16;
 
 use gpgkit::{
     AlgorithmAttributes, ApplicationRelatedData, AssignableOperation, CardCapabilities,
-    ChangeablePassword, Command, Crt, DataObject, EcUse, Encoding, ExtendedCapabilities,
-    ExtendedLength, FrameError, KeyRef, Occurrence, ParseError, Password, PasswordFormat,
-    PasswordKind, PasswordStatus, PrivateKey, Response, RsaImportFormat, SecureMessagingAlgorithm,
-    Status, TransferLimits,
+    ChangeablePassword, Command, Crt, DataObject, EcUse, ElementaryFile, Encoding,
+    ExtendedCapabilities, ExtendedLength, FrameError, KeyRef, Occurrence, ParseError, Password,
+    PasswordFormat, PasswordKind, PasswordStatus, PrivateKey, Response, RsaImportFormat,
+    SecureMessagingAlgorithm, Status, TransferLimits,
 };
 
 /// Attributes of an algorithm the specification does not describe: no part of a key is checked against them.
@@ -89,6 +89,17 @@ fn selection_and_data_objects_are_framed() {
         short(&Command::get_data(DataObject::ApplicationRelatedData).unwrap()),
         [0x00, 0xCA, 0x00, 0x6E, 0x00]
     );
+    for (file, low) in [
+        (ElementaryFile::Directory, 0x00),
+        (ElementaryFile::AtrInfo, 0x01),
+    ] {
+        let read = Command::get_file_data(file);
+        assert_eq!(
+            short(&read),
+            [0x00, 0xCB, 0x2F, low, 0x02, 0x5C, 0x00, 0x00]
+        );
+        assert!(!read.consumes_retry() && !read.destroys_key());
+    }
     assert_eq!(
         short(&Command::get_next_certificate()),
         [0x00, 0xCC, 0x7F, 0x21, 0x00]

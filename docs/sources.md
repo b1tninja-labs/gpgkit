@@ -84,6 +84,14 @@ Inferred, not settled by the text:
   back to the standard password format, as §4.3.2 describes for an invalid object.
 - A public key template with both an RSA part and a point, or with neither, is refused.
 
+Read for GET DATA with the odd instruction byte, 2026-12-27, through `primarysource` `gnupg read`: §4.1.1 to §4.1.3,
+§6.2, §7.1, §7.2.6 and §7.2.7; `gnupg search` for the instruction byte and the two file identifiers.
+
+- §7.2.6 gives the instruction for reading `EF.DIR` (`2F00`, §4.1.1) and `EF.ATR/INFO` (`2F01`, §4.1.3), with a general
+  reference data object in the data field, and no other use. §4.1.1 and §4.1.3 give the one form: the file identifier
+  in the parameter bytes and the empty tag list `5C00`. No other tag list is framed.
+- The secure messaging class byte `0C` of §7.2.6 is not used.
+
 Left out of the typed values on purpose: the tags and the instruction the specification reserves for Yubico's
 attestation: Yubico's additions belong to `ybkit` (`PLAN.md`).
 

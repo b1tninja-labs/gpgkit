@@ -108,6 +108,27 @@ pub enum Occurrence {
     Third,
 }
 
+/// An elementary file under the master file, outside the application, that GET DATA with the odd instruction byte
+/// reads (sections 4.1.1, 4.1.3 and 7.2.6). Both are optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ElementaryFile {
+    /// `EF.DIR`, which can declare the applications of the card.
+    Directory,
+    /// `EF.ATR/INFO`: the extended length information and the general feature management.
+    AtrInfo,
+}
+
+impl ElementaryFile {
+    /// The file identifier.
+    #[must_use]
+    pub const fn identifier(self) -> u16 {
+        match self {
+            Self::Directory => 0x2F00,
+            Self::AtrInfo => 0x2F01,
+        }
+    }
+}
+
 /// The operation that MANAGE SECURITY ENVIRONMENT gives another key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssignableOperation {
@@ -224,6 +245,24 @@ impl Command {
             Vec::new(),
             Expect::Maximum,
         ))
+    }
+
+    /// GET DATA with the odd instruction byte: all data objects of a file at once, with an empty tag list. It is the one
+    /// form the specification gives for this instruction.
+    ///
+    /// A card that indicates data object handling for the file (the card service data of the historical bytes, section
+    /// 6.2) should answer it directly after a reset, without a selection. The answer is not parsed here.
+    #[must_use]
+    pub fn get_file_data(file: ElementaryFile) -> Self {
+        let [p1, p2] = file.identifier().to_be_bytes();
+        // A general reference: the tag list 5C, of no tags.
+        Self::new(
+            Instruction::GetDataOdd,
+            p1,
+            p2,
+            vec![0x5C, 0x00],
+            Expect::Maximum,
+        )
     }
 
     /// GET NEXT DATA for the cardholder certificate, the one object the specification defines it for.

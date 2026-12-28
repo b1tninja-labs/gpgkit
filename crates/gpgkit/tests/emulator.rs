@@ -7,10 +7,11 @@ use std::num::NonZeroU16;
 use gpgkit::{
     AlgorithmAttributes, AlgorithmInformation, ApplicationId, ApplicationRelatedData,
     AssignableOperation, CardholderData, ChangeablePassword, Command, Crt, Curve, DataObject,
-    EcUse, EmulatedCard, Encoding, ExtendedLength, FrameError, GeneralFeatures, HistoricalBytes,
-    Kdf, KdfAlgorithm, KeyInformation, KeyRef, KeyStatus, LifeCycle, NeedsCryptography, Occurrence,
-    Password, PasswordFormat, PasswordStatus, PrivateKey, PublicKey, Response, RsaImportFormat,
-    SecuritySupport, Status, TouchPolicy, TransferLimits, UserInteraction,
+    EcUse, ElementaryFile, EmulatedCard, Encoding, ExtendedLength, FrameError, GeneralFeatures,
+    HistoricalBytes, Kdf, KdfAlgorithm, KeyInformation, KeyRef, KeyStatus, LifeCycle,
+    NeedsCryptography, Occurrence, Password, PasswordFormat, PasswordStatus, PrivateKey, PublicKey,
+    Response, RsaImportFormat, SecuritySupport, Status, TouchPolicy, TransferLimits,
+    UserInteraction,
 };
 
 const OK: Status = Status::Success;
@@ -1079,9 +1080,6 @@ fn the_pin_format_is_one_for_all_passwords() {
     );
 }
 
-/// GET DATA with the odd instruction byte for all of `EF.ATR/INFO`.
-const READ_INFORMATION: [u8; 8] = [0x00, 0xCB, 0x2F, 0x01, 0x02, 0x5C, 0x00, 0x00];
-
 #[test]
 fn ef_atr_info_is_read_without_selection() {
     let mut card = EmulatedCard::new();
@@ -1089,21 +1087,22 @@ fn ef_atr_info_is_read_without_selection() {
         0x7F, 0x66, 0x08, 0x02, 0x02, 0x08, 0x00, 0x02, 0x02, 0x08, 0x00, // 7F66
         0x7F, 0x74, 0x03, 0x81, 0x01, 0x20, // 7F74
     ];
-    assert_eq!(raw(&mut card, &READ_INFORMATION), (expected.to_vec(), OK));
+    let information = Command::get_file_data(ElementaryFile::AtrInfo);
+    assert_eq!(exchange(&mut card, &information), (expected.to_vec(), OK));
     // Reading it selects nothing.
     let read = Command::get_data(DataObject::ApplicationIdentifier).unwrap();
     assert_eq!(status(&mut card, &read), Status::ConditionsNotSatisfied);
     status(&mut card, &Command::select());
-    assert_eq!(raw(&mut card, &READ_INFORMATION), (expected.to_vec(), OK));
+    assert_eq!(exchange(&mut card, &information), (expected.to_vec(), OK));
+
+    // EF.DIR, which the card does not have.
+    let directory = Command::get_file_data(ElementaryFile::Directory);
+    assert_eq!(status(&mut card, &directory), Status::FileNotFound);
 
     for (bytes, refused) in [
-        // EF.DIR, which the card does not have, and an application data object.
+        // An application data object, then other data than the empty tag list.
         (
-            &[0x00, 0xCB, 0x2F, 0x00, 0x02, 0x5C, 0x00, 0x00][..],
-            Status::FileNotFound,
-        ),
-        (
-            &[0x00, 0xCB, 0x00, 0x4F, 0x02, 0x5C, 0x00, 0x00],
+            &[0x00, 0xCB, 0x00, 0x4F, 0x02, 0x5C, 0x00, 0x00][..],
             Status::FileNotFound,
         ),
         (&[0x00, 0xCB, 0x2F, 0x01, 0x00], BAD_DATA),
@@ -1118,7 +1117,7 @@ fn ef_atr_info_is_read_without_selection() {
     verify(&mut card, Password::Admin, b"12345678");
     status(&mut card, &Command::terminate());
     assert_eq!(
-        raw(&mut card, &READ_INFORMATION).1,
+        status(&mut card, &information),
         Status::ConditionsNotSatisfied
     );
 }
