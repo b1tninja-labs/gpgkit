@@ -14,8 +14,9 @@ stand in for, such a card without hand-written bytes.
 |---|---|
 | CCID framing and APDU exchange | `cardkit` |
 | Yubico's own additions to the OpenPGP application (touch policy, attestation) | `ybkit` |
-| OpenPGP packets, keys and signature verification (`RFC 9580`), in Python | `pgpenv` |
-| Cryptographic primitives | `cryptokit`; the owner said this project may use it (2026-12-23). Not yet a dependency |
+| OpenPGP algorithm registry, public key fingerprints, subkeys and their card keys | here |
+| OpenPGP packets, keyrings, signatures, revocation and expiry (`RFC 9580`), in Python | `pgpenv` |
+| Cryptographic primitives | `cryptokit` (the owner said this project may use it, 2026-12-23): SHA-1 and SHA-256 for fingerprints |
 
 ## Ladder
 

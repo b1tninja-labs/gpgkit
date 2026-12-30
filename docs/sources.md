@@ -5,7 +5,8 @@
 | OpenPGP card specification, version 3.4.1 of 2020-03-18, `gnupg.org/ftp/specs/OpenPGP-smart-card-application-3.4.pdf` | served by `primarysource` as `gnupg:openpgp-card`, fetched 2026-12-24 by its manifest, sha256 `2d2652a2bd69…`; read in part 2026-12-23 and 2026-12-24, see below |
 | GnuPG manuals: `gnupg:agent-protocol`, `gnupg:scdaemon-protocol`, `gnupg:assuan` | served by `primarysource`; not read (ROADMAP G1) |
 | `Rec. ITU-T X.690` (02/2021), BER | served by `primarysource`; §8.1.2.4, §8.1.2.4.1 and §8.1.2.4.2 read 2026-12-24 for two-byte tags |
-| `RFC 9580`, OpenPGP | confirmed current through `primarysource` `rfc_search` 2026-12-23; not read |
+| `RFC 9580`, OpenPGP | current; read in part 2026-12-29 through `primarysource` `rfc_read`, see below. Errata listed the same day: none changes what is built |
+| `RFC 9980`, post-quantum OpenPGP | §2.1 and §3.5 read 2026-12-29, for the algorithm identifiers |
 | `RFC 4880`, OpenPGP, obsoleted by `RFC 9580` | the one the card specification names; §3.7.1.2 and §3.7.1.3 read 2026-12-25 through `primarysource` `rfc get` for the 8-octet salt |
 
 Read from the card specification: §4.2.1 (application identifier), §4.4.1 and §4.4.2 (data object tables), parts of
@@ -219,3 +220,20 @@ the six curves of chapter 10; extended capabilities with PIN block format 2 and 
 CHALLENGE; command chaining, though it also takes extended length.
 The staged public key of `EmulatedCard::stage_generated_key` is not in the specification: it stands in for the key
 generation the card does not do.
+
+Read for the registry, fingerprints and certificates, 2026-12-29: `RFC 9580` §3.2, §5.2.3.29, §5.5.2, §5.5.4, §5.5.5,
+§9.1, §9.2, §9.3, §9.5, §11.2, §11.5, §11.5.1, appendix A.1 and A.3; card specification §4.4.2 and §4.4.3.9. The IANA
+`OpenPGP` registry is not imported in `primarysource`; the tables of the RFCs were used.
+
+Choices, where the text does not settle them:
+
+- Which card key a key flag asks for follows from the card's operations: certifying and signing are signatures, either
+  encryption flag is deciphering, authentication is internal authentication. No text ties the flags to the card.
+- A card's point on a NIST or brainpool curve may be `x || y` (§7.2.14 gives `2z`), and one on a legacy curve 32 native
+  bytes; `04` and `40` are added, the wire formats of `RFC 9580` §11.2. That the card means these forms by those lengths
+  is an assumption: no card was read.
+- Attribute identifier 22 (`EdDSALegacy`) is an `RFC 9580` identifier that the card specification does not describe.
+- Test vectors: the two samples of appendix A, and 13 public keys that `pgpenv` generated with `GnuPG` 2.4.9
+  (`tests/data/gnupg_keys.txt`), with the fingerprints `GnuPG` prints for them.
+- Not built: the keygrip. The `GnuPG` manual says only that it is a SHA-1 over a canonical S-expression of the public
+  key as `Libgcrypt` uses it, and no served source gives that layout.

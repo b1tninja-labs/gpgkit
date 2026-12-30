@@ -8,5 +8,9 @@ description = "GnuPG and OpenPGP card protocols as typed, I/O-free Rust"
 readme = "../../README.md"
 publish = false # remove once the name is confirmed free: python names.py --crates gpgkit
 
+[dependencies]
+# First-party (PORTFOLIO.md section 2): SHA-1 and SHA-256 for the fingerprints of version 4 and 6 keys.
+cryptokit = { version = "0.2.0", default-features = false, features = ["sha1", "sha2"] }
+
 [lints]
 workspace = true
