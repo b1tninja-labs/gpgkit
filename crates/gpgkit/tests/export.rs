@@ -335,3 +335,37 @@ fn each_key_has_its_own_objects_and_a_card_holds_no_version_6() {
         Err(FrameError::ValueLength(DataObject::FingerprintSignature))
     );
 }
+
+#[test]
+fn the_three_keys_of_a_card_export_together() {
+    let row = include_str!("data/card_export_three_keys.txt")
+        .lines()
+        .find(|line| !line.starts_with('#'))
+        .unwrap();
+    let f: Vec<&str> = row.split(' ').collect();
+    let primary = packet(KeyMaterial::Ecdsa {
+        curve: OpenPgpCurve::NistP256,
+        point: hex(f[0]),
+    });
+    let authentication = packet(KeyMaterial::EddsaLegacy {
+        point: [vec![0x40], hex(f[1])].concat(),
+    });
+    let [certification, encryption] = drafts(&primary);
+    let third =
+        SignatureDraft::subkey_binding(&primary, &authentication, KeyFlags::AUTHENTICATE, CREATED)
+            .unwrap();
+    let packets: Vec<Vec<u8>> = [certification, encryption, third]
+        .iter()
+        .zip(&f[2..5])
+        .map(|(draft, signature)| draft.finish(&hex(signature)).unwrap())
+        .collect();
+    let block = public_key_block(
+        &primary,
+        USER_ID,
+        &packets[0],
+        &[(&subkey(), &packets[1]), (&authentication, &packets[2])],
+    )
+    .unwrap();
+    assert_eq!(block, hex(f[5]));
+    assert_eq!(primary.fingerprint().unwrap().to_string(), f[6]);
+}
