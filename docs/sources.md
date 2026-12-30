@@ -237,3 +237,20 @@ Choices, where the text does not settle them:
   (`tests/data/gnupg_keys.txt`), with the fingerprints `GnuPG` prints for them.
 - Not built: the keygrip. The `GnuPG` manual says only that it is a SHA-1 over a canonical S-expression of the public
   key as `Libgcrypt` uses it, and no served source gives that layout.
+
+Read for exporting a card's public key, 2026-12-29: `RFC 9580` §4.2, §5 (table 3), §5.2.1, §5.2.3 (with §5.2.3.2,
+§5.2.3.3, §5.2.3.7, §5.2.3.32 and §5.2.3.35), §5.2.4, §5.5.1, §5.11, §6 (with §6.1 and §6.2) and appendix A.2; card
+specification §7.2.8 and §7.2.10.
+
+Choices and assumptions:
+
+- The card answers an ECDSA signature as `r` then `s`, each as long as the field, and an EdDSA one as `R` then `S`. The
+  served text of the card specification was not found to say so for ECDSA; no card was read.
+- Signatures are version 4 with SHA2-256 for RSA and Ed25519, and for ECDSA the hash that covers the field
+  (§5.2.3.2). The preferences in the certification (AES-256 and AES-128, SHA2-512 and SHA2-256, version 1 encrypted
+  data) are this crate's choice.
+- The armor carries the CRC24 although §6.1 discourages it: `GnuPG` 2.4.9 reported no valid data, with status 2, for a
+  block whose length is a multiple of three without one, and accepted it with one.
+- Test vectors: the digest of the sample signature of appendix A.2, and four exports (RSA, P-256, P-384, Ed25519) in
+  `tests/data/card_exports.txt`. Throwaway `OpenSSL` 3.5.6 keys stood in for the card. `GnuPG` 2.4.9 imported each
+  block, found both signatures good with `--check-signatures` and printed the same fingerprints.

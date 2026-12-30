@@ -39,6 +39,14 @@ pub enum KeyError {
     TooLong,
     /// An ECDH key from a card without the key derivation parameters, which the card does not hold.
     NoKdf,
+    /// Signatures and exports are made for version 4 keys only.
+    Version,
+    /// A primary key that cannot sign, or of an algorithm signatures are not built for.
+    CannotSign,
+    /// A subkey that certifies or signs needs a signature of its own, which is not built.
+    BackSignature,
+    /// A card's signature of another length than its key's.
+    Signature,
 }
 
 impl fmt::Display for KeyError {
@@ -51,6 +59,10 @@ impl fmt::Display for KeyError {
             Self::Zero => "a number that is zero",
             Self::TooLong => "too long for the length field",
             Self::NoKdf => "an ECDH key needs its key derivation parameters",
+            Self::Version => "only version 4 keys are signed here",
+            Self::CannotSign => "this key cannot make the signature",
+            Self::BackSignature => "a signing subkey needs its own signature, which is not built",
+            Self::Signature => "the card's signature has a wrong length",
         })
     }
 }
@@ -119,7 +131,7 @@ impl fmt::Debug for KeyMaterial {
 }
 
 /// Appends a number as a multiprecision integer (section 3.2): the length in bits, then the bytes.
-fn mpi(out: &mut Vec<u8>, value: &[u8]) -> Result<(), KeyError> {
+pub(crate) fn mpi(out: &mut Vec<u8>, value: &[u8]) -> Result<(), KeyError> {
     let start = value
         .iter()
         .position(|&byte| byte != 0)

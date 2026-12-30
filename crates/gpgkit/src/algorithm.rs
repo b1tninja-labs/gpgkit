@@ -143,6 +143,42 @@ impl<'a> AlgorithmAttributes<'a> {
         }
     }
 
+    /// The value for PUT DATA of `C1`, `C2` or `C3`: what [`AlgorithmAttributes::parse`] reads. Whether a card takes it
+    /// is in its algorithm information.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        match *self {
+            Self::Rsa {
+                modulus_bits,
+                exponent_bits,
+                import,
+            } => {
+                let [n0, n1] = modulus_bits.to_be_bytes();
+                let [e0, e1] = exponent_bits.to_be_bytes();
+                let format = match import {
+                    RsaImportFormat::Standard => 0x00,
+                    RsaImportFormat::StandardWithModulus => 0x01,
+                    RsaImportFormat::Crt => 0x02,
+                    RsaImportFormat::CrtWithModulus => 0x03,
+                };
+                vec![0x01, n0, n1, e0, e1, format]
+            }
+            Self::Ec {
+                usage,
+                oid,
+                import_with_public_key,
+            } => {
+                let id = match usage {
+                    EcUse::Ecdh => 0x12,
+                    EcUse::Ecdsa => 0x13,
+                };
+                let format: &[u8] = if import_with_public_key { &[0xFF] } else { &[] };
+                [&[id][..], oid, format].concat()
+            }
+            Self::Other { id, rest } => [&[id][..], rest].concat(),
+        }
+    }
+
     /// Reads the value of the attributes of this key, without tag and length.
     ///
     /// # Errors

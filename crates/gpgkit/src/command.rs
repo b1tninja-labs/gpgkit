@@ -9,8 +9,8 @@ use crate::key::{KeyRef, PrivateKey};
 use crate::tlv::{self, Objects};
 use crate::{
     APPLICATION_AID, AlgorithmAttributes, DataObject, ExtendedCapabilities, FrameError,
-    Instruction, Kdf, ParseError, PasswordFormat, PasswordStatus, SecureMessagingAlgorithm,
-    TransferLimits,
+    Instruction, Kdf, KeyFingerprint, ParseError, PasswordFormat, PasswordStatus,
+    SecureMessagingAlgorithm, TransferLimits,
 };
 
 /// The class byte: no secure messaging, last or only command of a chain.
@@ -305,6 +305,36 @@ impl Command {
             value.to_vec(),
             Expect::Nothing,
         ))
+    }
+
+    /// PUT DATA of the fingerprint of a key in the card (`C7` to `C9`).
+    ///
+    /// # Errors
+    ///
+    /// [`FrameError::ValueLength`] for a version 6 fingerprint, which a card has no room for.
+    pub fn put_fingerprint(key: KeyRef, fingerprint: &KeyFingerprint) -> Result<Self, FrameError> {
+        let object = match key {
+            KeyRef::Signature => DataObject::FingerprintSignature,
+            KeyRef::Decryption => DataObject::FingerprintDecryption,
+            KeyRef::Authentication => DataObject::FingerprintAuthentication,
+        };
+        Self::put_data(object, fingerprint.as_bytes())
+    }
+
+    /// PUT DATA of the generation time of a key (`CE` to `D0`): the creation time its fingerprint was computed with.
+    #[must_use]
+    pub fn put_generation_time(key: KeyRef, created: u32) -> Self {
+        let object = match key {
+            KeyRef::Signature => DataObject::GenerationTimeSignature,
+            KeyRef::Decryption => DataObject::GenerationTimeDecryption,
+            KeyRef::Authentication => DataObject::GenerationTimeAuthentication,
+        };
+        Self::tagged(
+            Instruction::PutData,
+            object,
+            created.to_be_bytes().to_vec(),
+            Expect::Nothing,
+        )
     }
 
     /// PUT DATA with the odd instruction byte: imports a private key, replacing the one in its place.

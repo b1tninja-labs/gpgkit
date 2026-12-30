@@ -3,7 +3,8 @@
 //! So far this holds the identifiers of the `OpenPGP` card application, the framing of its commands and answers,
 //! parsers for the data objects in those answers and an emulated card in memory, after version 3.4.1 of its
 //! specification, and the `OpenPGP` algorithm registry, public key fingerprints and a model of a key with its subkeys,
-//! after `RFC 9580` (`docs/sources.md`). Nothing here talks to a card.
+//! after `RFC 9580` (`docs/sources.md`). It also makes the public key block of a key on a card, with the signatures the
+//! card is asked for ([`SignatureDraft`]). Nothing here talks to a card.
 
 mod aid;
 mod algorithm;
@@ -12,6 +13,7 @@ mod command;
 mod data;
 mod emulator;
 mod error;
+mod export;
 mod fingerprint;
 mod historical;
 mod instruction;
@@ -39,6 +41,7 @@ pub use data::{
 };
 pub use emulator::{EmulatedCard, KeyDoesNotFit, NeedsCryptography};
 pub use error::{FrameError, ParseError};
+pub use export::{SignatureDraft, armor_public_key, public_key_block};
 pub use fingerprint::{KeyError, KeyFingerprint, KeyId, KeyMaterial, KeyVersion, PublicKeyPacket};
 pub use historical::{CardCapabilities, CardServiceData, HistoricalBytes, LifeCycle};
 pub use instruction::Instruction;
