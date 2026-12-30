@@ -254,3 +254,33 @@ Choices and assumptions:
 - Test vectors: the digest of the sample signature of appendix A.2, and four exports (RSA, P-256, P-384, Ed25519) in
   `tests/data/card_exports.txt`. Throwaway `OpenSSL` 3.5.6 keys stood in for the card. `GnuPG` 2.4.9 imported each
   block, found both signatures good with `--check-signatures` and printed the same fingerprints.
+
+## A fourth entry in `C5`, `C6` and `CD` (2026-12-30)
+
+Found on a card, not in a specification. `ApplicationRelatedData::parse` refused the application related data of a
+`YubiKey` 5C NFC FIPS, firmware 5.4.3, with `ParseError::Length(0x00C5)`. The structure of the answer, tags and lengths
+only, read with `GET DATA` of `6E` and nothing else (no PIN, no write):
+
+- `C5` 80 bytes and `C6` 80 bytes, where section 4.4.1 fixes three 20-byte entries, 60 bytes.
+- `CD` 16 bytes, where the specification has three 4-byte times, 12 bytes.
+- `DA` 6 bytes and `D9` 2 bytes, which `yubico:pgp-attestation` (`77da864a47a8`) names as the attestation key's
+  algorithm attributes and user interaction flag.
+- No `DB`, `DC` or `DD`, which the same page lists for the attestation key's fingerprint, CA fingerprint and generation
+  date.
+- All four fingerprints of `C5` were non-zero and different from each other; all four times of `CD` were non-zero;
+  all of `C6` was zero.
+
+What follows from that, and what does not:
+
+- The first three entries of each object are the three keys, in the order of the specification. Not checked against
+  the card's own key information beyond this card's fingerprints agreeing with what `gpg --card-status` printed.
+- `yubico:openpgp-enhancements` (`d700f8246781`) says "A fourth key slot is reserved for an attestation key". Neither
+  page says the fourth entry of `C5`, `C6` and `CD` is that key's. **That is an inference from one card**, and this
+  crate does not make it: `ExtraEntry` holds the fourth entry without saying what it is, and `ybkit` is where Yubico's
+  meaning belongs (`PLAN.md`).
+- Only 60 and 80 bytes are accepted for `C5` and `C6`, and 12 and 16 for `CD`. Any other length is still refused. A
+  card that sends four in one object and three in another is accepted: no source says a card must be consistent.
+- One card of one model. A card of another maker, or a `YubiKey` of another firmware, may differ.
+
+Tests: `tests/objects.rs`, built from the observed structure with made-up values. Checked by breaking the code five ways
+and watching the named test fail each time.

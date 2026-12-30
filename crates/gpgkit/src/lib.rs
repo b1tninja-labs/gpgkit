@@ -35,9 +35,10 @@ pub use command::{
     Password, PasswordKind,
 };
 pub use data::{
-    ApplicationRelatedData, CardholderData, ExtendedCapabilities, ExtendedLength, Fingerprint,
-    GeneralFeatures, KeyInformation, KeyStatus, PasswordFormat, PasswordStatus, PerKey,
-    SecureMessagingAlgorithm, SecuritySupport, Sex, TouchPolicy, UserInteraction, aes_cryptogram,
+    ApplicationRelatedData, CardholderData, ExtendedCapabilities, ExtendedLength, ExtraEntry,
+    Fingerprint, GeneralFeatures, KeyInformation, KeyStatus, PasswordFormat, PasswordStatus,
+    PerKey, SecureMessagingAlgorithm, SecuritySupport, Sex, TouchPolicy, UserInteraction,
+    aes_cryptogram,
 };
 pub use emulator::{EmulatedCard, KeyDoesNotFit, NeedsCryptography};
 pub use error::{FrameError, ParseError};
