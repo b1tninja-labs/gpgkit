@@ -265,8 +265,9 @@ only, read with `GET DATA` of `6E` and nothing else (no PIN, no write):
 - `CD` 16 bytes, where the specification has three 4-byte times, 12 bytes.
 - `DA` 6 bytes and `D9` 2 bytes, which `yubico:pgp-attestation` (`77da864a47a8`) names as the attestation key's
   algorithm attributes and user interaction flag.
-- No `DB`, `DC` or `DD`, which the same page lists for the attestation key's fingerprint, CA fingerprint and generation
-  date.
+- No `DB`, `DC` or `DD`. The card specification 3.4.1 itself reserves them in section 4.4.1: `DB` 20 bytes, "Reserved
+  for Fingerprint of Attestation key (Yubico)", `DC` 20 bytes, its CA fingerprint, and `DD` 4 bytes, its generation
+  date/time. `yubico:pgp-attestation` lists the same three.
 - All four fingerprints of `C5` were non-zero and different from each other; all four times of `CD` were non-zero;
   all of `C6` was zero.
 
@@ -275,8 +276,10 @@ What follows from that, and what does not:
 - The first three entries of each object are the three keys, in the order of the specification. Not checked against
   the card's own key information beyond this card's fingerprints agreeing with what `gpg --card-status` printed.
 - `yubico:openpgp-enhancements` (`d700f8246781`) says "A fourth key slot is reserved for an attestation key". Neither
-  page says the fourth entry of `C5`, `C6` and `CD` is that key's. **That is an inference from one card**, and this
-  crate does not make it: `ExtraEntry` holds the fourth entry without saying what it is, and `ybkit` is where Yubico's
+  that page nor the card specification says the fourth entry of `C5`, `C6` and `CD` is that key's, and the
+  specification puts the attestation key's fingerprint, CA fingerprint and date in `DB`, `DC` and `DD`, which this card
+  does not send. So the fourth entry is **not** where the specification puts the attestation key, and what it is stays
+  unknown. This crate does not guess: `ExtraEntry` holds it without saying what it is, and `ybkit` is where Yubico's
   meaning belongs (`PLAN.md`).
 - Only 60 and 80 bytes are accepted for `C5` and `C6`, and 12 and 16 for `CD`. Any other length is still refused. A
   card that sends four in one object and three in another is accepted: no source says a card must be consistent.

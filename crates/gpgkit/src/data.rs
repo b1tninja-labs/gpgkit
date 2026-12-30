@@ -378,12 +378,13 @@ impl UserInteraction {
 }
 
 /// The fourth entry that some cards add to the fingerprints (`C5`), the CA fingerprints (`C6`) and the generation
-/// times (`CD`), which the specification fixes at three each. What it is for is not said here: that is the card
-/// maker's, and `ybkit` reads it for Yubico.
+/// times (`CD`), which the specification fixes at three each (section 4.4.1). What it is is not known here.
 ///
 /// A `YubiKey` 5C NFC FIPS with firmware 5.4.3 sent 80 bytes for `C5` and `C6` and 16 for `CD` on 2026-12-30, which
 /// are 20 and 4 bytes more than the specification's 60 and 12. The first three entries are the signature,
-/// decryption and authentication keys, as in the specification.
+/// decryption and authentication keys, as in the specification. The specification reserves `DB`, `DC` and `DD` for
+/// the fingerprint, CA fingerprint and generation time of Yubico's attestation key, and that card sends none of
+/// them, so the fourth entry is not shown to be that key's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtraEntry {
     /// The fourth fingerprint, in `C5`; `None` for all zero bytes.
