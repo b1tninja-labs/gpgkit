@@ -369,3 +369,173 @@ fn the_three_keys_of_a_card_export_together() {
     assert_eq!(block, hex(f[5]));
     assert_eq!(primary.fingerprint().unwrap().to_string(), f[6]);
 }
+
+/// One row of `data/card_exports_signing_subkey.txt`.
+struct Signing {
+    primary: PublicKeyPacket,
+    signer: PublicKeyPacket,
+    back_input: Vec<u8>,
+    back_signature: Vec<u8>,
+    binding_input: Vec<u8>,
+    /// Of the certification, the signing subkey's binding and the encryption subkey's.
+    signatures: [Vec<u8>; 3],
+    block: Vec<u8>,
+    fingerprints: [String; 2],
+}
+
+fn material(kind: &str, public: &str) -> KeyMaterial {
+    let curve = |curve| KeyMaterial::Ecdsa {
+        curve,
+        point: hex(public),
+    };
+    match kind {
+        "rsa" => KeyMaterial::Rsa {
+            n: hex(public),
+            e: vec![1, 0, 1],
+        },
+        "p256" => curve(OpenPgpCurve::NistP256),
+        "p384" => curve(OpenPgpCurve::NistP384),
+        "ed" => KeyMaterial::EddsaLegacy {
+            point: [vec![0x40], hex(public)].concat(),
+        },
+        other => panic!("{other}"),
+    }
+}
+
+fn signing_fixtures() -> Vec<Signing> {
+    include_str!("data/card_exports_signing_subkey.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let f: Vec<&str> = line.split(' ').collect();
+            Signing {
+                primary: packet(material(f[0], f[1])),
+                signer: packet(material(f[2], f[3])),
+                back_input: hex(f[4]),
+                back_signature: hex(f[5]),
+                binding_input: hex(f[6]),
+                signatures: [hex(f[7]), hex(f[8]), hex(f[9])],
+                block: hex(f[10]),
+                fingerprints: [f[11].to_owned(), f[12].to_owned()],
+            }
+        })
+        .collect()
+}
+
+/// The subkey's own signature as a packet.
+fn back_packet(fixture: &Signing) -> Vec<u8> {
+    SignatureDraft::primary_key_binding(&fixture.primary, &fixture.signer, CREATED)
+        .unwrap()
+        .finish(&fixture.back_signature)
+        .unwrap()
+}
+
+#[test]
+fn exports_with_a_signing_subkey_are_the_ones_gnupg_accepted() {
+    let all = signing_fixtures();
+    assert_eq!(all.len(), 3);
+    for fixture in all {
+        let Signing {
+            primary, signer, ..
+        } = &fixture;
+        let name = &fixture.fingerprints[0];
+        assert_eq!(primary.fingerprint().unwrap().to_string(), *name);
+        assert_eq!(
+            signer.fingerprint().unwrap().to_string(),
+            fixture.fingerprints[1]
+        );
+        let back = SignatureDraft::primary_key_binding(primary, signer, CREATED).unwrap();
+        assert_eq!(back.card_input(), fixture.back_input, "{name}");
+        let [certification, encryption] = drafts(primary);
+        let binding = SignatureDraft::signing_subkey_binding(
+            primary,
+            signer,
+            KeyFlags::SIGN,
+            CREATED,
+            &back_packet(&fixture),
+        )
+        .unwrap();
+        assert_eq!(binding.card_input(), fixture.binding_input, "{name}");
+        let packets: Vec<Vec<u8>> = [certification, binding, encryption]
+            .iter()
+            .zip(&fixture.signatures)
+            .map(|(draft, signature)| draft.finish(signature).unwrap())
+            .collect();
+        let block = public_key_block(
+            primary,
+            USER_ID,
+            &packets[0],
+            &[(signer, &packets[1]), (&subkey(), &packets[2])],
+        )
+        .unwrap();
+        assert_eq!(block, fixture.block, "{name}");
+    }
+}
+
+#[test]
+fn only_the_subkeys_signature_over_these_keys_is_embedded() {
+    let all = signing_fixtures();
+    let bind = SignatureDraft::signing_subkey_binding;
+    for fixture in &all {
+        let Signing {
+            primary, signer, ..
+        } = fixture;
+        let back = back_packet(fixture);
+        let flags = KeyFlags::SIGN | KeyFlags::AUTHENTICATE;
+        assert!(bind(primary, signer, flags, CREATED, &back).is_ok());
+        for flags in [KeyFlags::AUTHENTICATE, KeyFlags::SIGN | KeyFlags::CERTIFY] {
+            assert_eq!(
+                bind(primary, signer, flags, CREATED, &back),
+                Err(KeyError::BackSignature)
+            );
+        }
+
+        let refused = |primary: &PublicKeyPacket, signer: &PublicKeyPacket, packet: &[u8]| {
+            assert_eq!(
+                bind(primary, signer, KeyFlags::SIGN, CREATED, packet),
+                Err(KeyError::WrongBackSignature)
+            );
+        };
+        // Another pair of keys: the two swapped, and the subkey with another creation time.
+        refused(signer, primary, &back);
+        let mut other = signer.clone();
+        other.created += 1;
+        refused(primary, &other, &back);
+        // Not a primary key binding: the certification, and the back signature with another type or packet tag.
+        let certification = drafts(primary)[0].finish(&fixture.signatures[0]).unwrap();
+        refused(primary, signer, &certification);
+        // Where the body starts: after a tag and one or two length bytes.
+        let body = if back[1] < 192 { 2 } else { 3 };
+        // The tag, the version, the type, the algorithm, the hash algorithm and the creation time.
+        for at in [0, body, body + 1, body + 2, body + 3, body + 8] {
+            let mut changed = back.clone();
+            changed[at] ^= 1;
+            refused(primary, signer, &changed);
+        }
+        // Cut short, at every length, and followed by more.
+        for length in 0..back.len() {
+            refused(primary, signer, &back[..length]);
+        }
+        refused(primary, signer, &[back.as_slice(), &[0]].concat());
+    }
+}
+
+#[test]
+fn a_subkey_signs_back_only_with_a_signing_algorithm_and_version_4() {
+    let fixture = signing_fixtures().remove(0);
+    let Signing {
+        primary, signer, ..
+    } = &fixture;
+    let draft = SignatureDraft::primary_key_binding;
+    assert_eq!(
+        draft(primary, &subkey(), CREATED),
+        Err(KeyError::CannotSign)
+    );
+    let mut version6 = primary.clone();
+    version6.version = KeyVersion::V6;
+    assert_eq!(draft(&version6, signer, CREATED), Err(KeyError::Version));
+    assert_eq!(draft(primary, &version6, CREATED), Err(KeyError::Version));
+    // The answer is as long as the subkey's signatures, not the primary key's.
+    let back = draft(primary, signer, CREATED).unwrap();
+    assert_eq!(back.finish(&[1; 63]), Err(KeyError::Signature));
+}

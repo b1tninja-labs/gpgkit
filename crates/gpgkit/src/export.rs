@@ -1,9 +1,14 @@
 //! A public key `gpg` can import, made with signatures from a card (`RFC 9580` sections 4.2, 5.2, 5.5.1, 5.11 and 6).
 //!
 //! Without I/O: a [`SignatureDraft`] gives the bytes for the card's PSO: COMPUTE DIGITAL SIGNATURE and takes the card's
-//! answer. Only version 4 keys and signatures are made, which is what a card holds. The signer is the primary key, so it
-//! is in the card's signature slot. A subkey that signs would need a signature of its own over the primary key, which is
-//! not built.
+//! answer. Only version 4 keys and signatures are made, which is what a card holds.
+//!
+//! The primary key signs the certification and every subkey binding. A subkey that signs also has to sign once itself:
+//! the primary key binding signature ([`SignatureDraft::primary_key_binding`]), which
+//! [`SignatureDraft::signing_subkey_binding`] embeds in the subkey binding.
+//!
+//! A card has one signature slot, so the caller has to arrange which key signs what:
+//! [`SignatureDraft::primary_key_binding`] says how.
 
 use crate::{
     HashAlgorithm, KeyError, KeyFlags, KeyMaterial, KeyVersion, PublicKeyPacket, SymmetricAlgorithm,
@@ -17,6 +22,7 @@ const PUBLIC_SUBKEY: u8 = 14;
 /// The positive certification of a user ID.
 const CERTIFICATION: u8 = 0x13;
 const SUBKEY_BINDING: u8 = 0x18;
+const PRIMARY_KEY_BINDING: u8 = 0x19;
 
 /// The DER bytes before the hash in a `DigestInfo` (card specification section 7.2.10.2).
 fn digest_info(hash: HashAlgorithm) -> Option<&'static [u8]> {
@@ -54,7 +60,7 @@ enum Scheme {
     Eddsa,
 }
 
-/// A signature waiting for the card.
+/// A signature waiting for the card or another signer.
 ///
 /// `Debug` shows neither the hash nor the signed data.
 #[derive(Clone, PartialEq, Eq)]
@@ -105,13 +111,20 @@ fn digest_of(hash: HashAlgorithm, data: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Appends one subpacket. Every one made here is shorter than 192 bytes, so its length has one byte.
+/// Appends one subpacket. Its length, which counts the type, has one or two bytes (section 5.2.3.7); an embedded
+/// signature needs two. The five byte form is not made.
 fn subpacket(out: &mut Vec<u8>, kind: u8, body: &[u8]) -> Result<(), KeyError> {
-    let length = u8::try_from(body.len() + 1)
-        .ok()
-        .filter(|&length| length < 192)
-        .ok_or(KeyError::TooLong)?;
-    out.extend([length, kind]);
+    match body.len() + 1 {
+        length @ 0..=191 => out.push(u8::try_from(length).map_err(|_| KeyError::TooLong)?),
+        length @ 192..=16319 => {
+            let [high, low] = u16::try_from(length - 192)
+                .map_err(|_| KeyError::TooLong)?
+                .to_be_bytes();
+            out.extend([high + 192, low]);
+        }
+        _ => return Err(KeyError::TooLong),
+    }
+    out.push(kind);
     out.extend_from_slice(body);
     Ok(())
 }
@@ -172,10 +185,12 @@ impl SignatureDraft {
             &[HashAlgorithm::Sha512.id(), HashAlgorithm::Sha256.id()],
         )?;
         subpacket(&mut preferences, 30, &[0x01])?;
-        Self::new(primary, CERTIFICATION, flags, created, &preferences, data)
+        let mut stated = key_flags(flags)?;
+        stated.extend(preferences);
+        Self::new(primary, CERTIFICATION, created, &stated, data)
     }
 
-    /// The primary key's binding of a subkey.
+    /// The primary key's binding of a subkey that neither certifies nor signs.
     ///
     /// # Errors
     ///
@@ -190,32 +205,88 @@ impl SignatureDraft {
         if flags.can_sign() || flags.can_certify() {
             return Err(KeyError::BackSignature);
         }
-        let mut data = Vec::new();
-        hashed_key(&mut data, primary)?;
-        hashed_key(&mut data, subkey)?;
-        Self::new(primary, SUBKEY_BINDING, flags, created, &[], data)
+        let stated = key_flags(flags)?;
+        let data = both_keys(primary, subkey)?;
+        Self::new(primary, SUBKEY_BINDING, created, &stated, data)
     }
 
-    fn new(
+    /// The signature a signing subkey makes over the primary key and itself (sections 5.2.1.9 and 5.2.4), saying that
+    /// the primary key owns it. The signer is the **subkey**: [`SignatureDraft::card_input`] is to be signed with its
+    /// private key, and [`SignatureDraft::finish`] takes that answer, as long as the subkey's signatures are. Give the
+    /// packet to [`SignatureDraft::signing_subkey_binding`].
+    ///
+    /// On a card, PSO: COMPUTE DIGITAL SIGNATURE always uses the key in the signature slot (card specification section
+    /// 7.2.10). The primary key signs the certification and every subkey binding, so while both keys are on one card
+    /// they cannot both be asked through it. The caller may have one of them elsewhere, or give the card the other key
+    /// between the two signatures. The specification also has INTERNAL AUTHENTICATE sign with the key in the
+    /// authentication slot (section 7.2.13), from a `DigestInfo` or a hash; no card was asked to, and the text does not
+    /// name `EdDSA` there. A signature made with another key than the subkey is not noticed here, only by whoever
+    /// verifies it.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::Version`] unless both keys are version 4, [`KeyError::CannotSign`] for a subkey that cannot sign,
+    /// and the errors of the keys' bodies.
+    pub fn primary_key_binding(
         primary: &PublicKeyPacket,
-        kind: u8,
+        subkey: &PublicKeyPacket,
+        created: u32,
+    ) -> Result<Self, KeyError> {
+        let data = both_keys(primary, subkey)?;
+        Self::new(subkey, PRIMARY_KEY_BINDING, created, &[], data)
+    }
+
+    /// The primary key's binding of a subkey that signs, with the subkey's own signature embedded in the hashed area
+    /// (sections 5.2.1.8 and 5.2.3.34). `back_signature` is the packet that [`SignatureDraft::finish`] gave for
+    /// [`SignatureDraft::primary_key_binding`] of the same two keys.
+    ///
+    /// That the packet is such a signature over these keys is checked, as far as the two bytes of the hash it holds
+    /// go. The signature itself is not verified.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::BackSignature`] unless the flags say that the subkey signs, and for flags that say it certifies,
+    /// which is not built. [`KeyError::WrongBackSignature`] for a packet that is not the primary key binding signature
+    /// of these two keys, and otherwise as [`SignatureDraft::certification`].
+    pub fn signing_subkey_binding(
+        primary: &PublicKeyPacket,
+        subkey: &PublicKeyPacket,
         flags: KeyFlags,
         created: u32,
-        preferences: &[u8],
+        back_signature: &[u8],
+    ) -> Result<Self, KeyError> {
+        if !flags.can_sign() || flags.can_certify() {
+            return Err(KeyError::BackSignature);
+        }
+        let data = both_keys(primary, subkey)?;
+        let embedded = check_back_signature(subkey, &data, back_signature)?;
+        let mut stated = key_flags(flags)?;
+        subpacket(&mut stated, 32, embedded)?;
+        Self::new(primary, SUBKEY_BINDING, created, &stated, data)
+    }
+
+    /// A version 4 signature by `signer` over `data`, with the creation time, then the `stated` subpackets, then the
+    /// issuer.
+    fn new(
+        signer: &PublicKeyPacket,
+        kind: u8,
+        created: u32,
+        stated: &[u8],
         mut data: Vec<u8>,
     ) -> Result<Self, KeyError> {
-        let (scheme, hash) = scheme(&primary.material)?;
-        let fingerprint = primary.fingerprint()?;
+        if signer.version != KeyVersion::V4 {
+            return Err(KeyError::Version);
+        }
+        let (scheme, hash) = scheme(&signer.material)?;
+        let fingerprint = signer.fingerprint()?;
 
         let mut subpackets = Vec::new();
         subpacket(&mut subpackets, 2, &created.to_be_bytes())?;
-        // Key flags, subpacket 27 (`1B`), marked critical by the high bit.
-        subpacket(&mut subpackets, 0x80 | 0x1B, &[flags.0])?;
-        subpackets.extend_from_slice(preferences);
+        subpackets.extend_from_slice(stated);
         let issuer = [&[0x04], fingerprint.as_bytes()].concat();
         subpacket(&mut subpackets, 33, &issuer)?;
 
-        let mut hashed = vec![0x04, kind, primary.material.algorithm_id(), hash.id()];
+        let mut hashed = vec![0x04, kind, signer.material.algorithm_id(), hash.id()];
         let length = u16::try_from(subpackets.len()).map_err(|_| KeyError::TooLong)?;
         hashed.extend(length.to_be_bytes());
         hashed.extend(subpackets);
@@ -277,6 +348,64 @@ impl SignatureDraft {
         }
         packet(SIGNATURE, &body)
     }
+}
+
+/// The key flags subpacket, 27 (`1B`), marked critical by the high bit.
+fn key_flags(flags: KeyFlags) -> Result<Vec<u8>, KeyError> {
+    let mut out = Vec::new();
+    subpacket(&mut out, 0x80 | 0x1B, &[flags.0])?;
+    Ok(out)
+}
+
+/// What a subkey binding and a primary key binding hash before their trailers: the primary key, then the subkey.
+fn both_keys(primary: &PublicKeyPacket, subkey: &PublicKeyPacket) -> Result<Vec<u8>, KeyError> {
+    let mut data = Vec::new();
+    hashed_key(&mut data, primary)?;
+    hashed_key(&mut data, subkey)?;
+    Ok(data)
+}
+
+/// The body of a primary key binding signature packet of the form [`SignatureDraft::finish`] makes, if it is by an
+/// algorithm of the subkey's and its hash bytes are those of `keys`, the data of [`both_keys`].
+fn check_back_signature<'a>(
+    subkey: &PublicKeyPacket,
+    keys: &[u8],
+    signature: &'a [u8],
+) -> Result<&'a [u8], KeyError> {
+    let wrong = KeyError::WrongBackSignature;
+    let (length, body) = match signature {
+        [0xC2, length @ 0..=191, body @ ..] => (usize::from(*length), body),
+        [0xC2, high @ 192..=223, low, body @ ..] => (
+            (usize::from(*high - 192) << 8) + usize::from(*low) + 192,
+            body,
+        ),
+        // No signature made here is longer than the two byte form reaches.
+        _ => return Err(wrong),
+    };
+    let &[4, PRIMARY_KEY_BINDING, algorithm, hash, high, low, ..] = body else {
+        return Err(wrong);
+    };
+    if length != body.len() || algorithm != subkey.material.algorithm_id() {
+        return Err(wrong);
+    }
+    let hash = HashAlgorithm::from_id(hash)
+        .filter(|&hash| digest_info(hash).is_some())
+        .ok_or(wrong)?;
+    let end = 6 + usize::from(u16::from_be_bytes([high, low]));
+    let (hashed, rest) = body.split_at_checked(end).ok_or(wrong)?;
+    let &[high, low, ref rest @ ..] = rest else {
+        return Err(wrong);
+    };
+    let left = rest
+        .get(usize::from(u16::from_be_bytes([high, low]))..)
+        .and_then(|after| after.get(..2))
+        .ok_or(wrong)?;
+    let mut data = keys.to_vec();
+    trailer(&mut data, hashed)?;
+    if digest_of(hash, &data)[..2] != *left {
+        return Err(wrong);
+    }
+    Ok(body)
 }
 
 /// A packet with a header of the current format (section 4.2.1).
@@ -401,6 +530,51 @@ mod tests {
             digest[24..],
             [0xAD, 0x87, 0x1F, 0x30, 0xB1, 0x74, 0x02, 0x80]
         );
+    }
+
+    /// Signatures whose hash bytes are right for the two keys, which no public function makes: one by the primary key
+    /// and one of the subkey binding's type.
+    #[test]
+    fn a_signature_over_these_keys_by_another_algorithm_or_of_another_type_is_refused() {
+        use crate::OpenPgpCurve;
+        let key = |material| PublicKeyPacket {
+            version: KeyVersion::V4,
+            created: 0,
+            material,
+        };
+        let primary = key(KeyMaterial::Ecdsa {
+            curve: OpenPgpCurve::NistP256,
+            point: [vec![4], vec![1; 64]].concat(),
+        });
+        let subkey = key(KeyMaterial::EddsaLegacy {
+            point: [vec![0x40], vec![1; 32]].concat(),
+        });
+        let data = both_keys(&primary, &subkey).unwrap();
+        let bind = |signer, kind| {
+            let back = SignatureDraft::new(signer, kind, 0, &[], data.clone())
+                .unwrap()
+                .finish(&[1; 64])
+                .unwrap();
+            SignatureDraft::signing_subkey_binding(&primary, &subkey, KeyFlags::SIGN, 0, &back)
+        };
+        assert!(bind(&subkey, PRIMARY_KEY_BINDING).is_ok());
+        for (signer, kind) in [(&primary, PRIMARY_KEY_BINDING), (&subkey, SUBKEY_BINDING)] {
+            assert_eq!(bind(signer, kind), Err(KeyError::WrongBackSignature));
+        }
+    }
+
+    #[test]
+    fn subpacket_lengths_count_the_type_and_take_one_or_two_bytes() {
+        let header = |length: usize| {
+            let mut out = Vec::new();
+            subpacket(&mut out, 32, &vec![0; length]).map(|()| out[..out.len() - length].to_vec())
+        };
+        assert_eq!(header(190), Ok(vec![191, 32]));
+        assert_eq!(header(191), Ok(vec![192, 0, 32]));
+        assert_eq!(header(446), Ok(vec![192, 255, 32]));
+        assert_eq!(header(447), Ok(vec![193, 0, 32]));
+        assert_eq!(header(16318), Ok(vec![254, 255, 32]));
+        assert_eq!(header(16319), Err(KeyError::TooLong));
     }
 
     #[test]

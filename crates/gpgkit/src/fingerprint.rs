@@ -43,8 +43,12 @@ pub enum KeyError {
     Version,
     /// A primary key that cannot sign, or of an algorithm signatures are not built for.
     CannotSign,
-    /// A subkey that certifies or signs needs a signature of its own, which is not built.
+    /// A subkey that certifies or signs needs a signature of its own. A signing one is bound with
+    /// [`SignatureDraft::signing_subkey_binding`](crate::SignatureDraft::signing_subkey_binding), which refuses flags
+    /// that do not say the subkey signs; a certifying one is not built.
     BackSignature,
+    /// A packet offered as a subkey's own signature that is not the primary key binding signature of those two keys.
+    WrongBackSignature,
     /// A card's signature of another length than its key's.
     Signature,
 }
@@ -61,7 +65,8 @@ impl fmt::Display for KeyError {
             Self::NoKdf => "an ECDH key needs its key derivation parameters",
             Self::Version => "only version 4 keys are signed here",
             Self::CannotSign => "this key cannot make the signature",
-            Self::BackSignature => "a signing subkey needs its own signature, which is not built",
+            Self::BackSignature => "the subkey's flags do not fit this kind of binding",
+            Self::WrongBackSignature => "not the subkey's signature over these keys",
             Self::Signature => "the card's signature has a wrong length",
         })
     }
