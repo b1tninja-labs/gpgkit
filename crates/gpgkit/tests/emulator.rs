@@ -683,6 +683,194 @@ fn signing_checks_everything_and_then_refuses() {
     );
 }
 
+fn signature_count(card: &mut EmulatedCard) -> u32 {
+    let data = get(card, DataObject::SecuritySupportTemplate);
+    SecuritySupport::parse(&data).unwrap().signature_count
+}
+
+#[test]
+fn a_staged_signature_is_given_once_and_only_past_every_check() {
+    let mut card = admin();
+    let sign = Command::sign(&[0x33; 51]).unwrap();
+    let signature = [0x5A; 256];
+    card.stage_signature(&signature);
+    // Every refusal is a status word with no data, and leaves the answer staged.
+    let refused = |card: &mut EmulatedCard, command: &Command, expected| {
+        assert_eq!(exchange(card, command), (Vec::new(), expected));
+    };
+    refused(&mut card, &sign, DENIED);
+    verify(&mut card, Password::User, b"123456");
+    refused(&mut card, &sign, DENIED);
+    verify(&mut card, Password::UserSigning, b"123456");
+    refused(&mut card, &sign, NOT_FOUND);
+    import(&mut card, KeyRef::Signature, &rsa_key(Some(&N)));
+    verify(&mut card, Password::UserSigning, b"123456");
+    let long = Command::sign(&[0x33; 103]).unwrap();
+    refused(&mut card, &long, BAD_DATA);
+    let flag = DataObject::UserInteractionSignature;
+    assert_eq!(put(&mut card, flag, &[0x01, 0x20]), OK);
+    verify(&mut card, Password::UserSigning, b"123456");
+    refused(&mut card, &sign, Status::SecurityRelatedIssue);
+    assert_eq!(put(&mut card, flag, &[0x00, 0x20]), OK);
+    assert_eq!(signature_count(&mut card), 0);
+
+    verify(&mut card, Password::UserSigning, b"123456");
+    assert_eq!(exchange(&mut card, &sign), (signature.to_vec(), OK));
+    assert_eq!(signature_count(&mut card), 1);
+    // One verification, one signature, also with an answer waiting.
+    card.stage_signature(&[0x5B; 64]);
+    refused(&mut card, &sign, DENIED);
+    verify(&mut card, Password::UserSigning, b"123456");
+    assert_eq!(exchange(&mut card, &sign), (vec![0x5B; 64], OK));
+    // The staged answer served once.
+    verify(&mut card, Password::UserSigning, b"123456");
+    assert_eq!(refusal(&mut card, &sign), NeedsCryptography::Signature);
+    assert_eq!(signature_count(&mut card), 2);
+}
+
+#[test]
+fn the_pw_status_byte_lets_pw1_serve_for_several_signatures() {
+    let mut card = admin();
+    let sign = Command::sign(&[0x33; 32]).unwrap();
+    import(&mut card, KeyRef::Signature, &rsa_key(Some(&N)));
+    assert_eq!(put(&mut card, DataObject::PasswordStatus, &[0x01]), OK);
+    verify(&mut card, Password::UserSigning, b"123456");
+    for count in 1..=2 {
+        card.stage_signature(&[count; 64]);
+        assert_eq!(exchange(&mut card, &sign), (vec![count; 64], OK));
+        assert_eq!(signature_count(&mut card), u32::from(count));
+    }
+    // A reset ends the verification all the same, and the staged answer waits.
+    card.stage_signature(&[3; 64]);
+    card.reset();
+    assert_eq!(status(&mut card, &Command::select()), OK);
+    assert_eq!(exchange(&mut card, &sign), (Vec::new(), DENIED));
+    verify(&mut card, Password::UserSigning, b"123456");
+    assert_eq!(exchange(&mut card, &sign), (vec![3; 64], OK));
+    assert_eq!(signature_count(&mut card), 3);
+}
+
+#[test]
+fn a_new_signature_key_starts_the_signature_counter_again() {
+    let mut card = admin();
+    let sign = Command::sign(&[0x33; 32]).unwrap();
+    let sign_once = |card: &mut EmulatedCard| {
+        card.stage_signature(&[0x5A; 64]);
+        verify(card, Password::UserSigning, b"123456");
+        assert_eq!(status(card, &sign), OK);
+    };
+    import(&mut card, KeyRef::Signature, &rsa_key(Some(&N)));
+    sign_once(&mut card);
+    // Other keys leave it, and so does a signature key that is not made.
+    import(&mut card, KeyRef::Decryption, &rsa_key(Some(&N)));
+    let generate = Command::generate_key(KeyRef::Signature);
+    assert_eq!(
+        refusal(&mut card, &generate),
+        NeedsCryptography::KeyGeneration
+    );
+    assert_eq!(signature_count(&mut card), 1);
+    assert_eq!(import(&mut card, KeyRef::Signature, &rsa_key(Some(&N))), OK);
+    assert_eq!(signature_count(&mut card), 0);
+
+    sign_once(&mut card);
+    let public = PublicKey::Rsa {
+        modulus: &N,
+        exponent: &E,
+    };
+    card.stage_generated_key(KeyRef::Signature, public).unwrap();
+    assert_eq!(status(&mut card, &generate), OK);
+    assert_eq!(signature_count(&mut card), 0);
+}
+
+#[test]
+fn a_staged_authentication_is_given_once_and_only_past_every_check() {
+    let mut card = admin();
+    let authenticate = Command::internal_authenticate(b"challenge").unwrap();
+    let answer = [0x6C; 256];
+    card.stage_authentication(&answer);
+    let refused = |card: &mut EmulatedCard, expected| {
+        assert_eq!(exchange(card, &authenticate), (Vec::new(), expected));
+    };
+    // PW1 for signing does not serve.
+    verify(&mut card, Password::UserSigning, b"123456");
+    refused(&mut card, DENIED);
+    verify(&mut card, Password::User, b"123456");
+    refused(&mut card, NOT_FOUND);
+    // A decryption key for ECDH cannot authenticate.
+    let ecdh = [&[0x12][..], &P256].concat();
+    let object = DataObject::AlgorithmAttributesDecryption;
+    assert_eq!(put(&mut card, object, &ecdh), OK);
+    let private = PrivateKey::Ec {
+        private: &[0x11; 32],
+        public: None,
+    };
+    assert_eq!(import(&mut card, KeyRef::Decryption, &private), OK);
+    let assign = Command::assign_key(
+        AssignableOperation::InternalAuthenticate,
+        KeyRef::Decryption,
+    );
+    assert_eq!(status(&mut card, &assign.unwrap()), OK);
+    refused(&mut card, Status::ConditionsNotSatisfied);
+    let assign = Command::assign_key(
+        AssignableOperation::InternalAuthenticate,
+        KeyRef::Authentication,
+    );
+    assert_eq!(status(&mut card, &assign.unwrap()), OK);
+    import(&mut card, KeyRef::Authentication, &rsa_key(Some(&N)));
+    let flag = DataObject::UserInteractionAuthentication;
+    assert_eq!(put(&mut card, flag, &[0x01, 0x20]), OK);
+    refused(&mut card, Status::SecurityRelatedIssue);
+    assert_eq!(put(&mut card, flag, &[0x00, 0x20]), OK);
+
+    // An answer for signing is another one.
+    card.stage_signature(&[0x5A; 64]);
+    assert_eq!(exchange(&mut card, &authenticate), (answer.to_vec(), OK));
+    assert_eq!(
+        refusal(&mut card, &authenticate),
+        NeedsCryptography::Authentication
+    );
+    // PW1 stays for the next one, and authentication is no signature to count.
+    card.stage_authentication(&[0x6D; 64]);
+    assert_eq!(exchange(&mut card, &authenticate), (vec![0x6D; 64], OK));
+    assert_eq!(signature_count(&mut card), 0);
+}
+
+#[test]
+fn a_terminated_card_gives_no_staged_answer_and_activation_drops_it() {
+    let mut card = admin();
+    let sign = Command::sign(&[0x33; 32]).unwrap();
+    let authenticate = Command::internal_authenticate(b"challenge").unwrap();
+    let ready = |card: &mut EmulatedCard| {
+        verify(card, Password::Admin, b"12345678");
+        import(card, KeyRef::Signature, &rsa_key(Some(&N)));
+        import(card, KeyRef::Authentication, &rsa_key(Some(&N)));
+        verify(card, Password::UserSigning, b"123456");
+        verify(card, Password::User, b"123456");
+    };
+    ready(&mut card);
+    card.stage_signature(&[0x5A; 64]);
+    assert_eq!(status(&mut card, &sign), OK);
+    card.stage_signature(&[0x5A; 64]);
+    card.stage_authentication(&[0x6C; 64]);
+    verify(&mut card, Password::UserSigning, b"123456");
+    assert_eq!(status(&mut card, &Command::terminate()), OK);
+    for command in [&sign, &authenticate] {
+        assert_eq!(
+            exchange(&mut card, command),
+            (Vec::new(), Status::ConditionsNotSatisfied)
+        );
+    }
+    assert_eq!(status(&mut card, &Command::activate()), OK);
+    assert_eq!(status(&mut card, &Command::select()), OK);
+    assert_eq!(signature_count(&mut card), 0);
+    ready(&mut card);
+    assert_eq!(refusal(&mut card, &sign), NeedsCryptography::Signature);
+    assert_eq!(
+        refusal(&mut card, &authenticate),
+        NeedsCryptography::Authentication
+    );
+}
+
 #[test]
 fn deciphering_and_authentication_follow_the_assigned_key() {
     let mut card = admin();

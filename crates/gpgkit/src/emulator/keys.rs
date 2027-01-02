@@ -107,11 +107,17 @@ impl Default for Slot {
     }
 }
 
-/// The three keys and whether there is an AES key.
+/// The most the signature counter can hold in its three bytes.
+const MAX_SIGNATURES: u32 = 0x00FF_FFFF;
+
+/// The three keys, whether there is an AES key, the signature counter and the staged answers.
 #[derive(Default)]
 pub(super) struct Keys {
     slots: [Slot; 3],
     pub(super) aes: bool,
+    signatures: u32,
+    pub(super) staged_signature: Option<Vec<u8>>,
+    pub(super) staged_authentication: Option<Vec<u8>>,
 }
 
 const ALL: [KeyRef; 3] = [
@@ -176,6 +182,23 @@ impl Keys {
         }
         self.slot(key).staged = Some(public);
         Ok(())
+    }
+
+    /// A new signature key, made or imported, starts the count again.
+    fn replaced(&mut self, key: KeyRef) {
+        if key == KeyRef::Signature {
+            self.signatures = 0;
+        }
+    }
+
+    fn count_signature(&mut self) {
+        self.signatures = (self.signatures + 1).min(MAX_SIGNATURES);
+    }
+
+    /// The signature counter as its data object codes it.
+    pub(super) fn signature_count(&self) -> [u8; 3] {
+        let [_, high, middle, low] = self.signatures.to_be_bytes();
+        [high, middle, low]
     }
 
     pub(super) fn information(&self) -> Vec<u8> {
@@ -357,6 +380,7 @@ impl EmulatedCard {
         let slot = self.contents.keys.slot(key);
         slot.origin = Origin::Imported;
         slot.public = public;
+        self.contents.keys.replaced(key);
         Ok(Vec::new())
     }
 
@@ -375,6 +399,7 @@ impl EmulatedCard {
             let answer = public.encode();
             slot.origin = Origin::Generated;
             slot.public = Some(public);
+            self.contents.keys.replaced(key);
             return Ok(answer);
         }
         self.contents.keys.present(key)?;
@@ -425,7 +450,13 @@ impl EmulatedCard {
         self.contents.keys.present(KeyRef::Signature)?;
         self.check_input(KeyRef::Signature, input)?;
         self.untouched(0)?;
-        Err(NeedsCryptography::Signature.into())
+        let keys = &mut self.contents.keys;
+        let signature = keys
+            .staged_signature
+            .take()
+            .ok_or(NeedsCryptography::Signature)?;
+        keys.count_signature();
+        Ok(signature)
     }
 
     fn decipher(&mut self, data: &[u8]) -> Outcome {
@@ -490,7 +521,8 @@ impl EmulatedCard {
         }
         self.check_input(key, apdu.data)?;
         self.untouched(2)?;
-        Err(NeedsCryptography::Authentication.into())
+        let staged = self.contents.keys.staged_authentication.take();
+        staged.ok_or(NeedsCryptography::Authentication.into())
     }
 
     pub(super) fn manage_security_environment(&mut self, apdu: &Apdu<'_>) -> Outcome {
@@ -522,4 +554,21 @@ fn external_point(data: &[u8]) -> Option<&[u8]> {
         value = inner;
     }
     Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Keys;
+
+    #[test]
+    fn the_signature_counter_stops_at_its_largest_value() {
+        let mut keys = Keys {
+            signatures: 0x00FF_FFFE,
+            ..Keys::default()
+        };
+        keys.count_signature();
+        assert_eq!(keys.signature_count(), [0xFF; 3]);
+        keys.count_signature();
+        assert_eq!(keys.signature_count(), [0xFF; 3]);
+    }
 }

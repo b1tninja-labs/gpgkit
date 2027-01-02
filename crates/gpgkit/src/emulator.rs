@@ -1,8 +1,8 @@
 //! An emulated `OpenPGP` card held in memory (specification chapters 5 to 7).
 //!
 //! It stands in for a card in tests. It does no cryptography: it keeps no private or AES key, only that there is
-//! one, and refuses with [`NeedsCryptography`] what only a key could answer. Where the specification does not settle a
-//! behaviour, the choice is listed in `docs/sources.md`.
+//! one, and refuses with [`NeedsCryptography`] what only a key could answer, unless a test staged the answer. Where the
+//! specification does not settle a behaviour, the choice is listed in `docs/sources.md`.
 
 mod apdu;
 mod keys;
@@ -34,13 +34,13 @@ pub enum NeedsCryptography {
     KeyGeneration,
     /// The public key of a key imported without it.
     PublicKeyDerivation,
-    /// PSO: COMPUTE DIGITAL SIGNATURE.
+    /// PSO: COMPUTE DIGITAL SIGNATURE, without an answer staged by [`EmulatedCard::stage_signature`].
     Signature,
     /// PSO: DECIPHER.
     Decipherment,
     /// PSO: ENCIPHER.
     Encipherment,
-    /// INTERNAL AUTHENTICATE.
+    /// INTERNAL AUTHENTICATE, without an answer staged by [`EmulatedCard::stage_authentication`].
     Authentication,
 }
 
@@ -189,6 +189,23 @@ impl EmulatedCard {
         public: PublicKey<'_>,
     ) -> Result<(), KeyDoesNotFit> {
         self.contents.keys.stage(key, public)
+    }
+
+    /// Gives the card the answer of the next PSO: COMPUTE DIGITAL SIGNATURE that it accepts.
+    ///
+    /// The card cannot sign, so without this it refuses to. The bytes are given back as they are and need not be a
+    /// signature of anything. The card treats the command as a real card would: a command it refuses gets a status word
+    /// and leaves the answer staged, and one it accepts counts in the signature counter and uses the answer up. Staging
+    /// again replaces the answer; ACTIVATE FILE after a termination drops it.
+    pub fn stage_signature(&mut self, signature: &[u8]) {
+        self.contents.keys.staged_signature = Some(signature.to_vec());
+    }
+
+    /// Gives the card the answer of the next INTERNAL AUTHENTICATE that it accepts.
+    ///
+    /// As [`EmulatedCard::stage_signature`], but this command does not count in the signature counter.
+    pub fn stage_authentication(&mut self, signature: &[u8]) {
+        self.contents.keys.staged_authentication = Some(signature.to_vec());
     }
 
     /// Takes one command as bytes and gives the answer as bytes, the status word last.

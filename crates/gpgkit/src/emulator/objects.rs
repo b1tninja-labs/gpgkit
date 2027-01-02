@@ -197,8 +197,7 @@ impl EmulatedCard {
             D::GeneralFeatureManagement => general_features(),
             D::PasswordStatus => self.contents.passwords.status_bytes().to_vec(),
             D::KeyInformation => self.contents.keys.information(),
-            // The counter stays at zero: the card signs nothing.
-            D::SecuritySupportTemplate => object(0x0093, &[0, 0, 0]),
+            D::SecuritySupportTemplate => object(0x0093, &self.contents.keys.signature_count()),
             D::CardholderCertificate => objects.certificates[instance].clone(),
             D::Kdf => objects.kdf.clone(),
             D::AlgorithmInformation => Keys::supported_algorithms(),
