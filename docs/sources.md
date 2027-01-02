@@ -254,6 +254,8 @@ Choices and assumptions:
 - Test vectors: the digest of the sample signature of appendix A.2, and four exports (RSA, P-256, P-384, Ed25519) in
   `tests/data/card_exports.txt`. Throwaway `OpenSSL` 3.5.6 keys stood in for the card. `GnuPG` 2.4.9 imported each
   block, found both signatures good with `--check-signatures` and printed the same fingerprints.
+  A fifth, of all three card keys (`tests/data/card_export_three_keys.txt`), passed the same way with its three
+  signatures.
 
 ## A fourth entry in `C5`, `C6` and `CD` (2026-12-30)
 
