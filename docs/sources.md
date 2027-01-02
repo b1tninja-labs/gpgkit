@@ -256,3 +256,35 @@ Choices and assumptions:
   block, found both signatures good with `--check-signatures` and printed the same fingerprints.
   A fifth, of all three card keys (`tests/data/card_export_three_keys.txt`), passed the same way with its three
   signatures.
+
+Read for a subkey that signs, 2027-01-01: `RFC 9580` §5.2.1.8, §5.2.1.9, §5.2.3.7, §5.2.3.9 to §5.2.3.11, §5.2.3.34,
+§5.2.3.35, §5.2.4, §10.1.5 and §13.13; card specification §7.2.10, §7.2.13 and §7.2.18.
+
+- The embedded signature goes in the hashed area. §5.2.1.8 asks for the subpacket and names no area; §13.13 says the
+  unhashed one is not protected.
+- The primary key binding carries the creation time and the issuer, and no key flags.
+- PSO: COMPUTE DIGITAL SIGNATURE always uses the signature key (§7.2.10). That INTERNAL AUTHENTICATE (§7.2.13) could
+  make the subkey's signature from the authentication slot is read from the text; no card was asked.
+- Test vectors: three exports in `tests/data/card_exports_signing_subkey.txt` (P-256 with Ed25519, Ed25519 with P-384,
+  RSA with RSA), throwaway `OpenSSL` 3.5.6 keys standing in for the signer. `GnuPG` 2.4.9 imported each, and verified a
+  document signature by the subkey. With the subkey's signature made by the primary key instead, `--check-signatures`
+  still reported good signatures, and `--verify` refused the subkey for an invalid cross-certification.
+
+Read for the staged signatures of the emulated card, 2027-01-01: card specification §4.4.1, §4.4.3.6, §4.4.3.7,
+§4.4.3.12, chapter 5, §7.2.2, §7.2.10, §7.2.13, §7.2.14, §7.8 and §7.9.
+
+- PSO: CDS needs PW1 `81`, INTERNAL AUTHENTICATE PW1 `82` (§7.2.10, §7.2.13, chapter 5). A first PW status byte of
+  `00` ends `81` with the command (§7.2.10).
+- The signature counter counts the use of PSO: CDS (§4.4.1) and restarts when a signature key is generated (§7.2.14) or
+  imported (§4.4.3.12).
+- Assumptions: only a signature that is given counts, and INTERNAL AUTHENTICATE never does; the counter stops at
+  `FFFFFF`; other algorithm attributes remove the signature key but leave the counter.
+- The staged answers of `EmulatedCard::stage_signature` and `stage_authentication` are not in the specification: they
+  stand in for the signing the card does not do. They are given as they are, with no check of length or content, and
+  are not tied to a key.
+
+The keygrip, searched 2027-01-01 and not built: the Libgcrypt manual (`gcry_pk_get_keygrip`) gives no layout. A post by
+Werner Koch to gcrypt-devel of June 2013 (`lists.gnutls.org/pipermail/gcrypt-devel/2013-June/002205.html`) says that
+for RSA it is the SHA-1 of the modulus. For elliptic curves a post of December 2017
+(`lists.gnutls.org/pipermail/gnupg-devel/2017-December/033300.html`) speaks of an S-expression of all curve parameters
+and does not list their order.
