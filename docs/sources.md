@@ -288,3 +288,36 @@ Werner Koch to gcrypt-devel of June 2013 (`lists.gnutls.org/pipermail/gcrypt-dev
 for RSA it is the SHA-1 of the modulus. For elliptic curves a post of December 2017
 (`lists.gnutls.org/pipermail/gnupg-devel/2017-December/033300.html`) speaks of an S-expression of all curve parameters
 and does not list their order.
+
+## A fourth entry in `C5`, `C6` and `CD` (2026-12-30)
+
+Found on a card, not in a specification. `ApplicationRelatedData::parse` refused the application related data of a
+`YubiKey` 5C NFC FIPS, firmware 5.4.3, with `ParseError::Length(0x00C5)`. The structure of the answer, tags and lengths
+only, read with `GET DATA` of `6E` and nothing else (no PIN, no write):
+
+- `C5` 80 bytes and `C6` 80 bytes, where section 4.4.1 fixes three 20-byte entries, 60 bytes.
+- `CD` 16 bytes, where the specification has three 4-byte times, 12 bytes.
+- `DA` 6 bytes and `D9` 2 bytes, which `yubico:pgp-attestation` (`77da864a47a8`) names as the attestation key's
+  algorithm attributes and user interaction flag.
+- No `DB`, `DC` or `DD`. The card specification 3.4.1 itself reserves them in section 4.4.1: `DB` 20 bytes, "Reserved
+  for Fingerprint of Attestation key (Yubico)", `DC` 20 bytes, its CA fingerprint, and `DD` 4 bytes, its generation
+  date/time. `yubico:pgp-attestation` lists the same three.
+- All four fingerprints of `C5` were non-zero and different from each other; all four times of `CD` were non-zero;
+  all of `C6` was zero.
+
+What follows from that, and what does not:
+
+- The first three entries of each object are the three keys, in the order of the specification. Not checked against
+  the card's own key information beyond this card's fingerprints agreeing with what `gpg --card-status` printed.
+- `yubico:openpgp-enhancements` (`d700f8246781`) says "A fourth key slot is reserved for an attestation key". Neither
+  that page nor the card specification says the fourth entry of `C5`, `C6` and `CD` is that key's, and the
+  specification puts the attestation key's fingerprint, CA fingerprint and date in `DB`, `DC` and `DD`, which this card
+  does not send. So the fourth entry is **not** where the specification puts the attestation key, and what it is stays
+  unknown. This crate does not guess: `ExtraEntry` holds it without saying what it is, and `ybkit` is where Yubico's
+  meaning belongs (`PLAN.md`).
+- Only 60 and 80 bytes are accepted for `C5` and `C6`, and 12 and 16 for `CD`. Any other length is still refused. A
+  card that sends four in one object and three in another is accepted: no source says a card must be consistent.
+- One card of one model. A card of another maker, or a `YubiKey` of another firmware, may differ.
+
+Tests: `tests/objects.rs`, built from the observed structure with made-up values. Checked by breaking the code five ways
+and watching the named test fail each time.

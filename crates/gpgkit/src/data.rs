@@ -377,6 +377,24 @@ impl UserInteraction {
     }
 }
 
+/// The fourth entry that some cards add to the fingerprints (`C5`), the CA fingerprints (`C6`) and the generation
+/// times (`CD`), which the specification fixes at three each (section 4.4.1). What it is is not known here.
+///
+/// A `YubiKey` 5C NFC FIPS with firmware 5.4.3 sent 80 bytes for `C5` and `C6` and 16 for `CD` on 2026-12-30, which
+/// are 20 and 4 bytes more than the specification's 60 and 12. The first three entries are the signature,
+/// decryption and authentication keys, as in the specification. The specification reserves `DB`, `DC` and `DD` for
+/// the fingerprint, CA fingerprint and generation time of Yubico's attestation key, and that card sends none of
+/// them, so the fourth entry is not shown to be that key's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraEntry {
+    /// The fourth fingerprint, in `C5`; `None` for all zero bytes.
+    pub fingerprint: Option<Fingerprint>,
+    /// The fourth CA fingerprint, in `C6`; `None` for all zero bytes.
+    pub ca_fingerprint: Option<Fingerprint>,
+    /// The fourth generation time, in `CD`; `None` for zero.
+    pub generation_time: Option<u32>,
+}
+
 /// The application related data (data object `6E`).
 ///
 /// Every field is optional here: which objects a card must send depends on what it supports. An object that is there
@@ -407,6 +425,9 @@ pub struct ApplicationRelatedData<'a> {
     pub ca_fingerprints: Option<[Option<Fingerprint>; 3]>,
     /// When the keys were generated, in seconds since 1 January 1970; `None` for not specified.
     pub generation_times: Option<PerKey<Option<u32>>>,
+    /// The fourth entry of `C5`, `C6` and `CD` when a card sends one: see [`ExtraEntry`]. `None` for a card
+    /// that sends the three the specification defines.
+    pub extra_entry: Option<ExtraEntry>,
     /// Which keys are there.
     pub key_information: Option<KeyInformation>,
     /// The user interaction flags.
@@ -436,6 +457,7 @@ impl fmt::Debug for ApplicationRelatedData<'_> {
             fingerprints,
             ca_fingerprints,
             generation_times,
+            extra_entry,
             key_information,
             user_interaction,
         } = self;
@@ -451,6 +473,7 @@ impl fmt::Debug for ApplicationRelatedData<'_> {
             .field("fingerprints", &fingerprints.map(|_| Redacted))
             .field("ca_fingerprints", &ca_fingerprints.map(|_| Redacted))
             .field("generation_times", generation_times)
+            .field("extra_entry", &extra_entry.map(|_| Redacted))
             .field("key_information", key_information)
             .field("user_interaction", user_interaction)
             .finish()
@@ -495,6 +518,20 @@ impl<'a> ApplicationRelatedData<'a> {
                 .map(|value| UserInteraction::parse(key, value))
                 .transpose()
         };
+        let prints = objects
+            .get(0x00C5)?
+            .map(|value| fingerprints(0x00C5, value))
+            .transpose()?;
+        let ca_prints = objects
+            .get(0x00C6)?
+            .map(|value| fingerprints(0x00C6, value))
+            .transpose()?;
+        let times = objects.get(0x00CD)?.map(generation_times).transpose()?;
+        let fourth = (
+            prints.and_then(|(_, fourth)| fourth),
+            ca_prints.and_then(|(_, fourth)| fourth),
+            times.and_then(|(_, fourth)| fourth),
+        );
         Ok(Self {
             application_id,
             historical_bytes,
@@ -519,20 +556,21 @@ impl<'a> ApplicationRelatedData<'a> {
                 .get(0x00C4)?
                 .map(PasswordStatus::parse)
                 .transpose()?,
-            fingerprints: objects
-                .get(0x00C5)?
-                .map(|value| fingerprints(0x00C5, value))
-                .transpose()?
-                .map(|[signature, decryption, authentication]| PerKey {
-                    signature,
-                    decryption,
-                    authentication,
+            fingerprints: prints.map(|([signature, decryption, authentication], _)| PerKey {
+                signature,
+                decryption,
+                authentication,
+            }),
+            ca_fingerprints: ca_prints.map(|(three, _)| three),
+            generation_times: times.map(|(three, _)| three),
+            extra_entry: match fourth {
+                (None, None, None) => None,
+                (fingerprint, ca_fingerprint, generation_time) => Some(ExtraEntry {
+                    fingerprint: fingerprint.flatten(),
+                    ca_fingerprint: ca_fingerprint.flatten(),
+                    generation_time: generation_time.flatten(),
                 }),
-            ca_fingerprints: objects
-                .get(0x00C6)?
-                .map(|value| fingerprints(0x00C6, value))
-                .transpose()?,
-            generation_times: objects.get(0x00CD)?.map(generation_times).transpose()?,
+            },
             key_information: objects
                 .get(0x00DE)?
                 .map(KeyInformation::parse)
@@ -557,31 +595,45 @@ impl<'a> ApplicationRelatedData<'a> {
     }
 }
 
-/// Three fingerprints of 20 bytes; all zero bytes stand for none.
-fn fingerprints(tag: u16, value: &[u8]) -> Result<[Option<Fingerprint>; 3], ParseError> {
-    let value: [u8; 60] = tlv::exact(tag, value)?;
-    let mut out = [None; 3];
-    for (slot, bytes) in out.iter_mut().zip(value.chunks_exact(20)) {
-        let fingerprint: Fingerprint = tlv::exact(tag, bytes)?;
-        *slot = (fingerprint != [0; 20]).then_some(fingerprint);
+/// Three fingerprints of 20 bytes, and the fourth if the card sends one ([`ExtraEntry`]); all zero bytes stand
+/// for none. Any length but 60 and 80 is refused.
+type Fingerprints = ([Option<Fingerprint>; 3], Option<Option<Fingerprint>>);
+
+fn fingerprints(tag: u16, value: &[u8]) -> Result<Fingerprints, ParseError> {
+    if value.len() != 60 && value.len() != 80 {
+        return Err(ParseError::Length(tag));
     }
-    Ok(out)
+    let mut entries = Vec::with_capacity(4);
+    for bytes in value.chunks_exact(20) {
+        let fingerprint: Fingerprint = tlv::exact(tag, bytes)?;
+        entries.push((fingerprint != [0; 20]).then_some(fingerprint));
+    }
+    let fourth = (entries.len() == 4).then(|| entries[3]);
+    Ok(([entries[0], entries[1], entries[2]], fourth))
 }
 
-/// Three big-endian times of 4 bytes; zero stands for not specified.
-fn generation_times(value: &[u8]) -> Result<PerKey<Option<u32>>, ParseError> {
-    let value: [u8; 12] = tlv::exact(0x00CD, value)?;
-    let mut times = [None; 3];
-    for (slot, bytes) in times.iter_mut().zip(value.chunks_exact(4)) {
-        let seconds = u32::from_be_bytes(tlv::exact(0x00CD, bytes)?);
-        *slot = (seconds != 0).then_some(seconds);
+/// Three big-endian times of 4 bytes, and the fourth if the card sends one; zero stands for not specified. Any length
+/// but 12 and 16 is refused.
+type Times = (PerKey<Option<u32>>, Option<Option<u32>>);
+
+fn generation_times(value: &[u8]) -> Result<Times, ParseError> {
+    if value.len() != 12 && value.len() != 16 {
+        return Err(ParseError::Length(0x00CD));
     }
-    let [signature, decryption, authentication] = times;
-    Ok(PerKey {
-        signature,
-        decryption,
-        authentication,
-    })
+    let mut times = Vec::with_capacity(4);
+    for bytes in value.chunks_exact(4) {
+        let seconds = u32::from_be_bytes(tlv::exact(0x00CD, bytes)?);
+        times.push((seconds != 0).then_some(seconds));
+    }
+    let fourth = (times.len() == 4).then(|| times[3]);
+    Ok((
+        PerKey {
+            signature: times[0],
+            decryption: times[1],
+            authentication: times[2],
+        },
+        fourth,
+    ))
 }
 
 /// The security support template (data object `7A`).

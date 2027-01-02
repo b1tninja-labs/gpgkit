@@ -862,3 +862,127 @@ fn public_key_lengths_are_checked_against_the_attributes() {
     };
     assert_eq!(modulus_and_exponent.check(&ec(ANNEX[0].1)), kind);
 }
+
+/// The structure of the answer a `YubiKey` 5C NFC FIPS (firmware 5.4.3) sent, 2026-12-30: `C5` and `C6` of 80 bytes and
+/// `CD` of 16, one entry more than the specification's three, and `DA` and `D9` for the attestation key, with no `DB`,
+/// `DC` or `DD`. Only the tags and lengths come from the card; every value is made up.
+fn four_slot_answer(entries: usize) -> Vec<u8> {
+    let mut fingerprints = vec![0; 20 * entries];
+    for (index, chunk) in fingerprints.chunks_exact_mut(20).enumerate() {
+        chunk.fill(0x10 + u8::try_from(index).unwrap());
+    }
+    let mut times = Vec::new();
+    for index in 0..entries {
+        times.extend((0x6500_0000_u32 + u32::try_from(index).unwrap() + 1).to_be_bytes());
+    }
+    let discretionary = [
+        object(0xC4, &PASSWORDS),
+        object(0xC5, &fingerprints),
+        object(0xC6, &vec![0; 20 * entries]),
+        object(0xCD, &times),
+        object(0xDA, &[0x13, 0x2A, 0x86, 0x48, 0xCE, 0x3D]),
+        object(0xD9, &[0x00, 0x20]),
+    ]
+    .concat();
+    object(
+        0x6E,
+        &[object(0x4F, &AID), object(0x73, &discretionary)].concat(),
+    )
+}
+
+#[test]
+fn a_fourth_entry_in_the_fingerprints_and_times_is_read_and_kept_apart() {
+    let answer = four_slot_answer(4);
+    let data = ApplicationRelatedData::parse(&answer).unwrap();
+
+    // The three keys of the specification are what they always were.
+    let prints = data.fingerprints.unwrap();
+    assert_eq!(prints.signature, Some([0x10; 20]));
+    assert_eq!(prints.decryption, Some([0x11; 20]));
+    assert_eq!(prints.authentication, Some([0x12; 20]));
+    assert_eq!(data.ca_fingerprints, Some([None, None, None]));
+    let times = data.generation_times.unwrap();
+    assert_eq!(times.signature, Some(0x6500_0001));
+    assert_eq!(times.authentication, Some(0x6500_0003));
+
+    // The fourth is in a field of its own, so no caller mistakes it for one of the three.
+    let fourth = data.extra_entry.unwrap();
+    assert_eq!(fourth.fingerprint, Some([0x13; 20]));
+    assert_eq!(fourth.ca_fingerprint, None);
+    assert_eq!(fourth.generation_time, Some(0x6500_0004));
+}
+
+#[test]
+fn a_card_that_sends_three_has_no_extra_entry() {
+    let answer = four_slot_answer(3);
+    let data = ApplicationRelatedData::parse(&answer).unwrap();
+    assert_eq!(data.extra_entry, None);
+    assert_eq!(data.fingerprints.unwrap().authentication, Some([0x12; 20]));
+}
+
+#[test]
+fn only_three_or_four_entries_are_accepted() {
+    for entries in [0_usize, 1, 2, 5, 6] {
+        let error = ApplicationRelatedData::parse(&four_slot_answer(entries)).unwrap_err();
+        assert!(
+            matches!(error, ParseError::Length(0xC5)),
+            "{entries} entries gave {error:?}"
+        );
+    }
+}
+
+/// The answer with one of `C5`, `C6` and `CD` given exactly `length` bytes; the other two are the real card's.
+fn answer_with(tag: u16, length: usize) -> Vec<u8> {
+    let of = |wanted: u16, normal: usize| {
+        let size = if wanted == tag { length } else { normal };
+        object(wanted, &vec![0x01; size])
+    };
+    let discretionary = [
+        object(0xC4, &PASSWORDS),
+        of(0xC5, 80),
+        of(0xC6, 80),
+        of(0xCD, 16),
+    ]
+    .concat();
+    object(
+        0x6E,
+        &[object(0x4F, &AID), object(0x73, &discretionary)].concat(),
+    )
+}
+
+#[test]
+fn a_length_that_is_not_whole_entries_is_refused() {
+    // The real card's lengths are accepted ...
+    for tag in [0xC5_u16, 0xC6, 0xCD] {
+        let normal = if tag == 0xCD { 16 } else { 80 };
+        ApplicationRelatedData::parse(&answer_with(tag, normal)).unwrap();
+    }
+    // ... and a length of a part of an entry, or of five, is not.
+    for (tag, wrong) in [
+        (0xC5_u16, 79_usize),
+        (0xC5, 81),
+        (0xC5, 100),
+        (0xC6, 61),
+        (0xC6, 79),
+        (0xCD, 13),
+        (0xCD, 15),
+        (0xCD, 17),
+        (0xCD, 20),
+    ] {
+        let error = ApplicationRelatedData::parse(&answer_with(tag, wrong)).unwrap_err();
+        assert!(
+            matches!(error, ParseError::Length(t) if t == tag),
+            "{tag:#X} of {wrong} bytes gave {error:?}"
+        );
+    }
+}
+#[test]
+fn the_debug_output_does_not_show_the_extra_entry() {
+    let answer = four_slot_answer(4);
+    let data = ApplicationRelatedData::parse(&answer).unwrap();
+    let shown = format!("{data:?}");
+    assert!(shown.contains("extra_entry"));
+    for secret in ["0x13", "19, 19", "1694498820", "65000004"] {
+        assert!(!shown.contains(secret), "{secret} in {shown}");
+    }
+}
